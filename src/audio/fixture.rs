@@ -49,7 +49,7 @@ fn clip(path: &Path) -> Result<(Arc<Vec<f32>>, u32)> {
     Ok((samples, rate))
 }
 
-fn read(path: &Path) -> Result<(Vec<f32>, u32)> {
+pub(crate) fn read(path: &Path) -> Result<(Vec<f32>, u32)> {
     let mut reader = hound::WavReader::open(path)
         .wrap_err_with(|| format!("could not open the audio fixture {}", path.display()))?;
     let spec = reader.spec();

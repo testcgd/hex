@@ -24,6 +24,11 @@ impl LiveStream {
     /// just punctuation). Always `false` without live text, and after the
     /// engine clears the text for an interrupted stream.
     pub(crate) fn heard_words(&self) -> bool {
+        // A provisional Qwen guess on a fraction of a second must not
+        // override the whole-clip speech detector on release.
+        if self.preview.is_some() {
+            return false;
+        }
         self.partials
             .as_ref()
             .and_then(|(partials, _)| partials.latest())
@@ -39,6 +44,28 @@ impl LiveStream {
             return;
         }
         self.fed += samples.len();
+        if let Some(audio) = &self.preview {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            match audio.append(samples) {
+                Ok(true) => {
+                    let _ = self.commands.send(Command::FeedPreview {
+                        stream: self.id,
+                        audio: audio.clone(),
+                    });
+                }
+                Ok(false) => {}
+                Err(()) => {
+                    self.cancel.cancel();
+                    let _ = self.commands.send(Command::Cancel { stream: self.id });
+                    tracing::warn!(
+                        "live preview fell behind; keeping the clip for offline transcription"
+                    );
+                }
+            }
+            return;
+        }
         let _ = self.commands.send(Command::Feed {
             stream: self.id,
             samples: samples.to_vec(),
@@ -116,6 +143,10 @@ impl LiveStream {
 impl Drop for LiveStream {
     fn drop(&mut self) {
         if !self.finished {
+            if let Some(audio) = &self.preview {
+                self.cancel.cancel();
+                drop(audio.take());
+            }
             let _ = self.commands.send(Command::Cancel { stream: self.id });
         }
     }
@@ -761,6 +792,17 @@ pub(super) fn drive_stream(
         let Ok(command) = commands.recv() else {
             return StreamEnd::Disconnected;
         };
+        let command = match command {
+            Command::FeedPreview { stream: s, audio } if s == id => {
+                let samples = audio.take();
+                if samples.is_empty() {
+                    continue;
+                }
+                Command::Feed { stream: s, samples }
+            }
+            Command::FeedPreview { .. } => continue,
+            command => command,
+        };
         match command {
             Command::Feed { stream: s, samples } if s == id => {
                 fed += samples.len();
@@ -860,7 +902,7 @@ pub(super) fn drive_yielding(
                     return None;
                 }
             },
-            Command::Feed { .. } => {}
+            Command::Feed { .. } | Command::FeedPreview { .. } => {}
             // Only a dictation stream reads an ignored head.
             Command::IgnoreHead { .. } => {}
             Command::Background { work, .. } => work(None),

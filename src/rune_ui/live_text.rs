@@ -555,12 +555,17 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
             plate_state.tentative.clone()
         })
         .key("tentative")
-        .truncate()
         .font(p.k.ty.ui)
         .color(p.faint());
-        let spaced = rtl
-            && !plate_state.stable.trim().is_empty()
-            && plate_state.tentative.starts_with(char::is_whitespace);
+        // Qwen previews replace the entire hypothesis. Keep the newest words
+        // visible as they change; a tentative suffix still follows its stable prefix.
+        let has_stable = !plate_state.stable.trim().is_empty();
+        let words = if has_stable {
+            words.truncate()
+        } else {
+            words.truncate_head()
+        };
+        let spaced = rtl && has_stable && plate_state.tentative.starts_with(char::is_whitespace);
         if spaced { words.mr(RTL_SPACE) } else { words }
     });
     let line = row().key("line").min_w(0.0).shrink();
@@ -696,6 +701,34 @@ mod tests {
             let [_, _, _, line] = rect(&rt, "stable").unwrap();
             assert!(line < PLATE_H, "one line: {line}");
             assert_eq!(rect(&rt, "tentative").is_some(), !tentative.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_long_tentative_chinese_line_shows_the_latest_revision() {
+        let prefix = "今天我们一起检查实时听写的效果，".repeat(10);
+        let mut rt = runtime("", "", false);
+        for ending in ["先去火车站", "先去汽车站"] {
+            rt.update(|plate, tx| {
+                plate.set_words(String::new(), format!("{prefix}{ending}"));
+                tx.instant();
+            });
+            rt.frame(0.0);
+            let tree = &rt.core().tree;
+            let slot = tree
+                .find_slot(|n| n.key.as_deref() == Some("tentative"))
+                .unwrap();
+            let node = tree.node(slot);
+            let cut = node.elided.expect("the line overflows the plate");
+            assert_eq!(cut.head, 0, "the ellipsis comes before the visible words");
+            assert!(cut.tail > 0);
+            let visible = node
+                .text()
+                .unwrap()
+                .content
+                .get(cut.tail..)
+                .expect("cut at a UTF-8 boundary");
+            assert!(visible.ends_with(ending), "latest words missing: {visible}");
         }
     }
 

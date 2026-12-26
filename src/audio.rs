@@ -16,6 +16,8 @@ pub(crate) mod direct_capture;
 mod downmix;
 pub(crate) mod effect_holds;
 mod fixture;
+#[cfg(target_os = "windows")]
+pub(crate) use fixture::read as read_fixture_wav;
 #[cfg_attr(any(target_os = "linux", target_os = "windows"), allow(dead_code))]
 pub(crate) mod hex_microphone;
 pub(crate) mod idle_sleep;

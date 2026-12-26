@@ -17,6 +17,7 @@ mod partials;
 pub(crate) mod pause_casing;
 mod pause_chunks;
 mod pause_seams;
+mod preview;
 mod slot;
 mod streaming;
 mod yielding;
@@ -135,6 +136,12 @@ pub(crate) enum Command {
     Feed {
         stream: u64,
         samples: Vec<f32>,
+    },
+    /// One wake-up for all Qwen preview samples accumulated since the last
+    /// read. The capture keeps its own lossless copy for the offline finish.
+    FeedPreview {
+        stream: u64,
+        audio: preview::PreviewAudio,
     },
     /// Raises the clip samples ignored at the stream's head, as Hex's output
     /// suppression only reports that it took effect after the stream began.
@@ -334,6 +341,7 @@ pub struct LiveStream {
     fed: usize,
     finished: bool,
     commands: Sender<Command>,
+    preview: Option<preview::PreviewAudio>,
     /// The stream's text so far, with live text on, and the last version
     /// [`Self::take_partial`] returned.
     partials: Option<(Partials, u64)>,
@@ -583,12 +591,10 @@ impl TranscriptionEngine {
             return None;
         }
         let partials = (self.live_text)().then(Partials::default);
-        let held = self.held.lock().unwrap_or_else(|error| error.into_inner());
-        let skip = held.skips_stream_without_live_text();
-        let streams_terms = held
-            .selection()
-            .is_some_and(|s| crate::dictation::vocabulary::streams_terms_for(s.model));
-        drop(held);
+        let model = self.held_selection().map(|s| s.model);
+        let preview_only = preview::whole_clip_final(model);
+        let skip = preview_only || crate::transcription::requires_closing_mark(model);
+        let streams_terms = model.is_some_and(crate::dictation::vocabulary::streams_terms_for);
         if !forced && partials.is_none() && skip {
             return None;
         }
@@ -615,6 +621,7 @@ impl TranscriptionEngine {
             fed: 0,
             finished: false,
             commands: self.commands.clone(),
+            preview: preview_only.then(preview::PreviewAudio::default),
             partials: partials.map(|partials| (partials, 0)),
             heard_screen_terms: screen_terms,
             streams_terms,
@@ -717,22 +724,25 @@ impl TranscriptionEngine {
         clip: Vec<f32>,
         offline: Offline,
     ) -> Result<PendingTranscript> {
-        let (stream, stream_cancel, punctuates_downstream) = match stream {
-            Some(mut stream) => {
-                stream.finished = true;
-                (
-                    Some(stream.id),
-                    Some(stream.cancel.clone()),
-                    stream.punctuates_downstream,
-                )
-            }
-            None => (None, None, false),
-        };
         let pause_chunks = if stream.is_none() {
             pause_chunks.and_then(PauseChunks::into_finish)
         } else {
             None
         };
+        // Dropping a Qwen preview aborts its current decode. The original
+        // offline job then gets the trimmed clip and final OCR/vocabulary.
+        let (stream, stream_cancel, punctuates_downstream) =
+            match stream.filter(|s| s.preview.is_none()) {
+                Some(mut stream) => {
+                    stream.finished = true;
+                    (
+                        Some(stream.id),
+                        Some(stream.cancel.clone()),
+                        stream.punctuates_downstream,
+                    )
+                }
+                None => (None, None, false),
+            };
         let chunk_cancel = pause_chunks.as_ref().map(|finish| finish.cancel.clone());
         self.request(clip.len(), stream_cancel, chunk_cancel, |job| {
             Command::Finish {
@@ -1270,7 +1280,7 @@ impl Worker {
                 }
                 Command::Shutdown => return,
                 // Stale input for a stream that already ended.
-                Command::Feed { .. } | Command::Cancel { .. } => {}
+                Command::Feed { .. } | Command::FeedPreview { .. } | Command::Cancel { .. } => {}
             }
             // A park requested while recording retries as soon as recording
             // pauses, unless an explicit local command just ran above.
@@ -1346,6 +1356,9 @@ impl Worker {
         commands: &Receiver<Command>,
         next: &mut VecDeque<Command>,
     ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let options = self
             .model()
             .and_then(|model| model.stream_options().cloned());
@@ -1380,7 +1393,12 @@ impl Worker {
         let trailing_silence = stream_trailing_silence(model);
         let closing_mark = stream_requires_closing_mark(model);
         let opening_slack = stream_opening_slack(model);
+        let preview_only = preview::whole_clip_final(model_id(model));
         let ended = model.with_stream(&options, cancel, |stream| {
+            if preview_only {
+                // Qwen re-encodes the original prefix, including its pauses.
+                return drive_stream(id, stream, commands, stalled, partials, next, &mut stats);
+            }
             let mut capped = PauseCap::new(stream, trailing_silence)
                 .ignoring_head(head_ignored)
                 .opening_slack(opening_slack);
@@ -1439,6 +1457,11 @@ impl Worker {
                         tracing::warn!(%reason, "live stream unusable; transcribing the full clip");
                         self.offline(clip, offline, Source::Fallback(reason), started, job);
                     }
+                }
+            }
+            Ok(StreamEnd::Cancelled) if preview_only => {
+                if let Some(partials) = partials {
+                    partials.publish(Partial::default());
                 }
             }
             Ok(StreamEnd::Cancelled) | Ok(StreamEnd::Disconnected) => {}

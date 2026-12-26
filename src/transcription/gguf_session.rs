@@ -274,9 +274,12 @@ impl OfflineGgufSession {
         })
     }
 
-    /// Lets a dictation's whole-clip runs on Auto be limited to the chosen
-    /// languages `definition` knows (Labs › Only my languages).
-    pub(crate) fn limit_auto_languages(&mut self, definition: &ModelDefinition, language: &str) {
+    /// Applies the catalog's dictation capabilities and Auto language choices.
+    pub(crate) fn configure_dictation(&mut self, definition: &ModelDefinition, language: &str) {
+        if self.architecture == "qwen3_asr" {
+            self.supports_streaming &= definition.streams
+                && definition.id == crate::transcription::models::TranscriptionModelId::Qwen3Asr06B;
+        }
         let engine = self
             .model
             .capabilities()
@@ -319,7 +322,7 @@ impl OfflineGgufSession {
     /// whole-clip run decodes the term alongside the greedy path; streams and
     /// TDT heads rescore the greedy transcript). Whisper and Qwen3-ASR read it
     /// as their context prompt (`crate::dictation::vocabulary::transcription_prompt`),
-    /// in whole-clip runs only. A run that reads only the prompt has its
+    /// on whole-clip runs and Qwen3-ASR previews. A run that reads only the prompt has its
     /// listed "sounds like" spellings corrected after the run instead
     /// (`crate::dictation::vocabulary::correct_sounds_like`).
     fn with_vocabulary<'a>(
@@ -338,7 +341,9 @@ impl OfflineGgufSession {
                     None => Cow::Borrowed(options),
                 }
             }
-            VocabularySlot::Prompt(max_chars) if !stream && options.prompt.is_none() => {
+            VocabularySlot::Prompt(max_chars)
+                if (!stream || self.architecture == "qwen3_asr") && options.prompt.is_none() =>
+            {
                 match crate::dictation::vocabulary::transcription_prompt(max_chars) {
                     Some(prompt) => Cow::Owned(transcribe_cpp::RunOptions {
                         prompt: Some(prompt),
@@ -488,8 +493,11 @@ impl OfflineGgufSession {
         options: &transcribe_cpp::RunOptions,
         tuning: StreamTuning,
     ) -> Option<transcribe_cpp::StreamOptions> {
-        let requested = tuning.options(self.stream_menus.as_ref());
-        let mut probe = self.probe_silence(options, &requested);
+        let mut requested = tuning.options(self.stream_menus.as_ref());
+        if self.architecture == "qwen3_asr" {
+            requested.commit_policy = transcribe_cpp::CommitPolicy::OnFinalize;
+        }
+        let mut probe = self.probe_geometry(options, &requested);
         let mut geometry = requested;
         if probe.is_err() && geometry.family.is_some() {
             tracing::warn!(
@@ -497,7 +505,7 @@ impl OfflineGgufSession {
                 "this stream geometry is outside the model's menu; using its default"
             );
             geometry = transcribe_cpp::StreamOptions::default();
-            probe = self.probe_silence(options, &geometry);
+            probe = self.probe_geometry(options, &geometry);
         }
         match probe {
             Ok(()) => Some(geometry),
@@ -508,13 +516,43 @@ impl OfflineGgufSession {
         }
     }
 
-    /// Runs [`STREAM_PREWARM_SAMPLES`] of silence through one stream, which
-    /// prewarms the stream graph too.
-    fn probe_silence(
+    /// Exercises a stream on the selected device and prewarms its graph.
+    fn probe_geometry(
         &mut self,
         options: &transcribe_cpp::RunOptions,
         stream_options: &transcribe_cpp::StreamOptions,
     ) -> transcribe_cpp::Result<()> {
+        if self.architecture == "qwen3_asr" {
+            // Warm the first, short and longer shapes before the microphone
+            // opens. Otherwise driver pipeline creation can stall live text
+            // for seconds mid-sentence. Use a locally generated, unplayed tone
+            // above the preview activity gate, and no vocabulary.
+            let probe: Vec<_> = (0..STREAM_PREWARM_SAMPLES)
+                .map(|i| if i % 80 < 40 { 0.02 } else { -0.02 })
+                .collect();
+            let options = transcribe_cpp::RunOptions {
+                prompt: Some(String::new()),
+                ..options.clone()
+            };
+            return self.with_stream(
+                &options,
+                stream_options,
+                &transcribe_cpp::CancelToken::new(),
+                |stream| {
+                    let mut start = 0;
+                    for end in [8_960, 32_000, 64_000, STREAM_PREWARM_SAMPLES] {
+                        let update = stream.feed(&probe[start..end])?;
+                        if start == 0 && update.revision == 0 {
+                            return Err(transcribe_cpp::Error::Unsupported(
+                                "Qwen did not decode the initial preview".into(),
+                            ));
+                        }
+                        start = end;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
         self.with_stream(
             options,
             stream_options,
