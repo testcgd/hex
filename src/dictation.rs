@@ -1392,6 +1392,9 @@ impl DictationCapture {
         let through = recording.pre_press
             + ended_at.duration_since(recording.started_at)
             + tail.min(release_tail::MIN_RELEASE_TAIL);
+        if let Some(stream) = recording.stream.as_mut() {
+            stream.stop_preview_on_release();
+        }
         recording.feed_limit = Some(samples_for(through, PARAKEET_SAMPLE_RATE));
     }
 

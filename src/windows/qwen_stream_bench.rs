@@ -28,6 +28,9 @@ pub(crate) struct Report {
     pub(crate) first_partial_ms: Option<u64>,
     partial_updates: usize,
     pub(crate) before_release: bool,
+    tail_and_trim_ms: u64,
+    gate_ms: u64,
+    final_job_ms: u64,
     release_ms: u64,
     offline_ms: u64,
     pub(crate) final_text: String,
@@ -122,7 +125,11 @@ pub(crate) fn replay(
     }
     // Mirror windows::dictation::finish before handing anything to the model.
     // A discarded clip never reached either decoder, so record that explicitly.
-    if clip.is_near_silent_for(false) {
+    let tail_and_trim_ms = release_wall.elapsed().as_millis() as u64;
+    let gate = Instant::now();
+    let silent = clip.is_near_silent_for(false);
+    let gate_ms = gate.elapsed().as_millis() as u64;
+    if silent {
         return Ok(Report {
             backend,
             backend_after: engine.held_backend(),
@@ -133,6 +140,9 @@ pub(crate) fn replay(
             first_partial_ms,
             partial_updates,
             before_release,
+            tail_and_trim_ms,
+            gate_ms,
+            final_job_ms: 0,
             release_ms: release_wall.elapsed().as_millis() as u64,
             offline_ms: 0,
             final_text: String::new(),
@@ -148,6 +158,7 @@ pub(crate) fn replay(
     let chunks = clip.take_pause_chunks();
     let audio = clip.into_transcription_samples();
     let reference = audio.clone();
+    let job_start = Instant::now();
     let result = engine
         .finish_with_ocr(stream, chunks, audio, Default::default())?
         .wait()
@@ -155,6 +166,7 @@ pub(crate) fn replay(
     let source = result.source.label().to_owned();
     let final_text = result.text;
     let release_ms = release_wall.elapsed().as_millis() as u64;
+    let final_job_ms = job_start.elapsed().as_millis() as u64;
     let offline_start = Instant::now();
     let offline_text = engine
         .finish_with_ocr(None, None, reference, Default::default())?
@@ -171,6 +183,9 @@ pub(crate) fn replay(
         first_partial_ms,
         partial_updates,
         before_release,
+        tail_and_trim_ms,
+        gate_ms,
+        final_job_ms,
         release_ms,
         offline_ms: offline_start.elapsed().as_millis() as u64,
         final_matches_offline: Some(final_text == offline_text),

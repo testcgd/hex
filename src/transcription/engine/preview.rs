@@ -15,6 +15,20 @@ impl TranscriptionEngine {
 }
 
 impl LiveStream {
+    /// A Qwen partial will never be committed. Release the model as soon as
+    /// the key goes up so an in-flight preview can unwind during the tail.
+    /// Keep the stream handle as a marker for the independent offline finish.
+    pub(crate) fn stop_preview_on_release(&mut self) {
+        if !self.finished
+            && let Some(audio) = &self.preview
+        {
+            self.finished = true;
+            self.cancel.cancel();
+            drop(audio.take());
+            let _ = self.commands.send(Command::Cancel { stream: self.id });
+        }
+    }
+
     /// Qwen's decoder coalesces these small feeds. Faster live text delivers
     /// audio in time for the 560 ms onset and 320 ms native refresh. With
     /// it off, send the accumulated second in one call for lower GPU use.
@@ -121,6 +135,38 @@ mod tests {
             tentative: "嗯".to_owned(),
         });
         assert!(!stream.heard_words());
+    }
+
+    #[test]
+    fn key_up_stops_one_preview_without_dropping_the_offline_tail() {
+        let (engine, commands) = engine();
+        let engine = engine.with_live_text();
+        let mut stream = engine.begin_where(0, false).unwrap();
+        let Command::Begin { cancel, .. } = commands.recv().unwrap() else {
+            panic!("expected Begin");
+        };
+        stream.feed(&[0.1, 0.2]);
+        let Command::FeedPreview { audio, .. } = commands.recv().unwrap() else {
+            panic!("expected preview");
+        };
+        stream.stop_preview_on_release();
+        stream.stop_preview_on_release();
+        stream.feed(&[0.3, 0.4]);
+        assert!(cancel.is_cancelled());
+        assert!(audio.take().is_empty());
+        assert!(matches!(commands.recv().unwrap(), Command::Cancel { .. }));
+        assert!(commands.try_recv().is_err());
+        let _finish = engine
+            .finish_with(
+                Some(stream),
+                vec![0.1, 0.2, 0.3, 0.4],
+                Box::new(|_, _| unreachable!()),
+            )
+            .unwrap();
+        assert!(
+            matches!(commands.recv().unwrap(), Command::Finish { stream: None, clip, .. } if clip == [0.1, 0.2, 0.3, 0.4])
+        );
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
