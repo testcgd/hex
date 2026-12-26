@@ -3,6 +3,7 @@ use std::process::Command;
 
 fn main() {
     check_windows_split();
+    qwen_preview_capability();
     x86_baseline();
     let version = build_version();
     println!("cargo:rustc-env=HEX_BUILD_VERSION={version}");
@@ -136,6 +137,34 @@ fn main() {
             developer_dir.trim()
         );
         println!("cargo:rustc-link-arg=-Wl,-rpath,{swift_runtime}");
+    }
+}
+
+// The stock 0.6.0 bindings can link the preview engine without an ABI change.
+// A normal checkout with the stock engine must keep the offline catalog entry.
+fn qwen_preview_capability() {
+    println!("cargo::rustc-check-cfg=cfg(hex_qwen_preview)");
+    println!("cargo:rerun-if-env-changed=TRANSCRIBE_DIR");
+    let Some(prefix) = std::env::var_os("TRANSCRIBE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    for dir in ["lib", "lib64"] {
+        let path = prefix.join(dir).join("transcribe-link.json");
+        if !path.is_file() {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            path.with_file_name("transcribe.lib").display()
+        );
+        let manifest = std::fs::read(&path)
+            .ok()
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+        if manifest.is_some_and(|doc| doc["qwen3_asr_06b_streaming"] == true) {
+            println!("cargo::rustc-cfg=hex_qwen_preview");
+        }
+        break;
     }
 }
 

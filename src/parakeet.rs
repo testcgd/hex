@@ -1279,7 +1279,7 @@ impl Parakeet {
         }
         let mut session = OfflineGgufSession::new(model)?;
         if let (Some(selection), Some(definition)) = (selection, &definition) {
-            session.limit_auto_languages(definition, &selection.language);
+            session.configure_dictation(definition, &selection.language);
         }
         let weights_bytes = std::fs::metadata(model_path).map_or(0, |meta| meta.len() as usize);
         Ok(Self {

@@ -1,0 +1,1369 @@
+diff --git a/cmake/transcribe-install.cmake b/cmake/transcribe-install.cmake
+index 855bda14ac5316bc5766acbac9f1bb5ace084b6e..e5acae5e1ada1adab668f74fee45c08b4b089cec 100644
+--- a/cmake/transcribe-install.cmake
++++ b/cmake/transcribe-install.cmake
+@@ -267,6 +267,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/transcribe-link.json"
+   \"backend_dl\": ${_backend_dl_json},
+   \"module_dir\": ${_module_dir_json},
+   \"backends\": [${_kinds_json}],
++  \"qwen3_asr_06b_streaming\": true,
+   \"metal_embed\": ${_metal_embed},
+   \"include_dir\": \"${CMAKE_INSTALL_INCLUDEDIR}\",
+   \"lib_dir\": \"${CMAKE_INSTALL_LIBDIR}\",
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index a1e52363a3a593fbde17a12379a10174e166346a..662a274cbe84ebfd2cf933bc49bd7a30c6c1f457 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -986,6 +986,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+     vk_pipeline pipeline_cumsum_multipass2_f32;
+     vk_pipeline pipeline_argmax_f32;
++    vk_pipeline pipeline_qwen_argmax_f32;
+     vk_pipeline pipeline_count_equal_i32;
+     vk_pipeline pipeline_dsv4_hc_comb_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 07f5d6240625dbf04157534015e7950f5ccbe429..d0438f43e5963221fb581926f47a5b478a8c4104 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4027,6 +4027,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
++    // Experimental, opt-in. Keep the selection constant across lazy shader compilation.
++    static const bool qwen_wide_argmax = [] {
++        const char *value = getenv("GGML_VK_QWEN_WIDE_ARGMAX");
++        return value != nullptr && strcmp(value, "1") == 0;
++    }();
++    if (qwen_wide_argmax && device->vendor_id == VK_VENDOR_ID_NVIDIA && device->subgroup_size == 32 &&
++        strstr(device->properties.deviceName.data(), "RTX 4060 Ti") != nullptr &&
++        device->properties.limits.maxComputeWorkGroupInvocations >= 512 &&
++        device->properties.limits.maxComputeWorkGroupSize[0] >= 512 &&
++        device->properties.limits.maxComputeSharedMemorySize >= 4096) {
++        ggml_vk_create_pipeline(device, device->pipeline_qwen_argmax_f32, "qwen_argmax_f32", qwen_argmax_f32_len,
++                                qwen_argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
++    }
+
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -10178,6 +10191,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         return nullptr;
+     case GGML_OP_ARGMAX:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
++            if (ctx->device->pipeline_qwen_argmax_f32 && src0->ne[0] == 151936 && ggml_nrows(src0) == 1 &&
++                strcmp(ggml_get_name(dst), "qwen3_asr.0_6b.step.argmax") == 0) {
++                return ctx->device->pipeline_qwen_argmax_f32;
++            }
+             return ctx->device->pipeline_argmax_f32;
+         }
+         return nullptr;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b0db50b595c9ec235e3248c60bb23a515d10b5c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp
+@@ -0,0 +1,63 @@
++#version 450
++
++#include "generic_head.glsl"
++
++// Exactly one row, 151936 float32 logits, on a device whose original argmax
++// uses 32 lanes. More invocations scan the row without changing its tie tree.
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++layout(binding = 0) readonly buffer Input { float logits[]; };
++layout(binding = 1) writeonly buffer Output { int token[]; };
++
++const uint workers = 512;
++const uint lanes = 32;
++shared float values[workers];
++shared uint indices[workers];
++
++void main() {
++    const uint id = gl_LocalInvocationID.x;
++    float best = uintBitsToFloat(0xff800000u); // -infinity; ignore unordered candidates
++    uint best_index = id;
++    for (uint i = id; i < p.KX; i += workers) {
++        const float candidate = logits[i];
++        if (candidate > best) {
++            best = candidate;
++            best_index = i;
++        }
++    }
++    values[id] = best;
++    indices[id] = best_index;
++    barrier();
++
++    // Reassemble each ORIGINAL lane. Strict scanning keeps the earliest
++    // index on equal values. A NaN in its first element poisons that lane in
++    // the old shader; a NaN anywhere else never wins an ordered comparison.
++    if (id < lanes) {
++        best = logits[id];
++        best_index = id;
++        for (uint shard = id; shard < workers; shard += lanes) {
++            const float candidate = values[shard];
++            const uint index = indices[shard];
++            if (candidate > best || (candidate == best && index < best_index)) {
++                best = candidate;
++                best_index = index;
++            }
++        }
++        values[id] = best;
++        indices[id] = best_index;
++    }
++    barrier();
++
++    // Identical left/right operands, ordered strict comparison, and order of
++    // lane pairing as argmax.comp on a 32-lane device. Equal maxima in
++    // different lanes do not necessarily select the smaller token id.
++    for (uint stride = lanes / 2; stride > 0; stride /= 2) {
++        if (id < stride && values[id] < values[id + stride]) {
++            values[id] = values[id + stride];
++            indices[id] = indices[id + stride];
++        }
++        barrier();
++    }
++    if (id == 0) {
++        token[0] = int(indices[0]);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 759d08a37dadaac5fbea5765aa0bc349d2aaf330..2cec4ee22e6c82a0aa69db30c18a483edca17640 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1101,6 +1101,7 @@ void process_shaders() {
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+
+     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
++    string_to_spv("qwen_argmax_f32", "argmax_qwen_f32.comp", {});
+     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ce74e26add0104fd32f6deaafe2b36f44c02f083..ec3c4935c7eaf63ff8876cd54c62251866acf011 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -69,6 +69,7 @@ add_library(transcribe
+     arch/canary/encoder.cpp
+     arch/canary/decoder.cpp
+     arch/qwen3_asr/model.cpp
++    arch/qwen3_asr/stream.cpp
+     arch/qwen3_asr/capabilities.cpp
+     arch/qwen3_asr/weights.cpp
+     arch/qwen3_asr/encoder.cpp
+diff --git a/src/arch/qwen3_asr/model.cpp b/src/arch/qwen3_asr/model.cpp
+index 401c2f34a2c301233baf1a959224a74980f30b2f..fa57bfe0fff8298919d9ba60cbf1726fbf566d23 100644
+--- a/src/arch/qwen3_asr/model.cpp
++++ b/src/arch/qwen3_asr/model.cpp
+@@ -183,7 +183,12 @@ transcribe_status load_header(Loader &                             loader,
+         return TRANSCRIBE_ERR_GGUF;
+     }
+
+-    *out_model = m.release();
++    // Streaming here is a runtime replay capability, independent of whether
++    // an older GGUF advertised native chunked attention. Only opt in the
++    // standard 0.6B variant with the expected frontend and tokenizer.
++    m->caps.supports_streaming = m->variant == "qwen3-asr-0.6b" && m->hparams.fe_sample_rate == 16000 &&
++                                 m->tok.has_encoder() && m->tok.find("<asr_text>") >= 0;
++    *out_model                 = m.release();
+     return TRANSCRIBE_OK;
+ }
+
+@@ -313,14 +318,17 @@ transcribe_status init_context(transcribe_model *                model,
+         if (cc->kv_type == TRANSCRIBE_KV_TYPE_F32) {
+             kv_type = GGML_TYPE_F32;
+         }
+-        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary,
+-                                            /*n_ctx=*/2048, cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim,
+-                                            cm->hparams.dec_n_layers, kv_type)) {
++        // Start ordinary 0.6B dictations at the step graph's minimum.
++        // decode_audio still grows to fit the full prompt and token budget.
++        const int initial_ctx = cm->caps.supports_streaming ? 1024 : 2048;
++        if (!transcribe::causal_lm::kv_init(cc->kv_cache, cm->plan.primary, initial_ctx, cm->hparams.dec_n_kv_heads,
++                                            cm->hparams.dec_head_dim, cm->hparams.dec_n_layers, kv_type)) {
+             transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+                                 "qwen3_asr init_context: KV cache allocation failed "
+-                                "(n_ctx=2048, %d kv-heads x %d head-dim x %d layers) — "
++                                "(n_ctx=%d, %d kv-heads x %d head-dim x %d layers) — "
+                                 "out of memory.",
+-                                cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim, cm->hparams.dec_n_layers);
++                                initial_ctx, cm->hparams.dec_n_kv_heads, cm->hparams.dec_head_dim,
++                                cm->hparams.dec_n_layers);
+             return TRANSCRIBE_ERR_OOM;
+         }
+     }
+@@ -544,7 +552,7 @@ transcribe_status encode_language_prefix(const transcribe::Tokenizer & tok,
+     return TRANSCRIBE_OK;
+ }
+
+-namespace {  // reopen anon for the rest of the file's helpers.
++namespace {
+
+ // run_params::allowed_languages on auto. The model writes
+ // "language {Name}<asr_text>" first; the prompt is seeded with the token
+@@ -691,7 +699,8 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
+                                 QwenAsrModel *       cm,
+                                 const float *        mel,
+                                 int                  n_chunks,
+-                                std::vector<float> & out) {
++                                std::vector<float> & out,
++                                int                  first_chunk = 0) {
+     const size_t in_chunk  = static_cast<size_t>(cm->hparams.enc_n_window) * 2 * cm->hparams.enc_num_mel_bins;
+     const size_t out_chunk = static_cast<size_t>(cm->hparams.enc_d_model) * aftercnn_len(cm->hparams.enc_n_window * 2);
+     out.resize(out_chunk * n_chunks);
+@@ -710,6 +719,9 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
+         }
+         transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
+         for (int c0 = c_begin; c0 < c_end; c0 += pass) {
++            if (cc->poll_abort()) {
++                return TRANSCRIBE_ERR_ABORTED;
++            }
+             ggml_backend_tensor_set(sb.mel_in, mel + static_cast<size_t>(c0) * in_chunk, 0, ggml_nbytes(sb.mel_in));
+             if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, sb.graph);
+                 gs != GGML_STATUS_SUCCESS) {
+@@ -722,9 +734,9 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
+         return TRANSCRIBE_OK;
+     };
+
+-    const int n_full = n_chunks - n_chunks % kConvPassChunks;
+-    if (n_full > 0) {
+-        if (const transcribe_status st = run_passes(kConvPassChunks, 0, n_full); st != TRANSCRIBE_OK) {
++    const int n_full = n_chunks - (n_chunks - first_chunk) % kConvPassChunks;
++    if (n_full > first_chunk) {
++        if (const transcribe_status st = run_passes(kConvPassChunks, first_chunk, n_full); st != TRANSCRIBE_OK) {
+             return st;
+         }
+     }
+@@ -734,10 +746,15 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
+     return TRANSCRIBE_OK;
+ }
+
+-transcribe_status run(transcribe_session *          session,
+-                      const float *                 pcm,
+-                      int                           n_samples,
+-                      const transcribe_run_params * params) {
++}  // namespace
++
++// One independent full-attention decode. Only a preview may seed text from
++// the previous hypothesis. No audio embeddings or KV positions survive.
++transcribe_status decode_audio(transcribe_session *          session,
++                               const float *                 pcm,
++                               int                           n_samples,
++                               const transcribe_run_params * params,
++                               PreviewState *                preview) {
+     if (session == nullptr || pcm == nullptr || n_samples <= 0) {
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+@@ -748,8 +765,7 @@ transcribe_status run(transcribe_session *          session,
+         return TRANSCRIBE_ERR_INVALID_ARG;
+     }
+
+-    // Pre-run abort check (Qwen3-ASR is single-shot, so this is the only
+-    // observation point).
++    // Long runs also check between graphs and at each generated token.
+     if (cc->poll_abort()) {
+         return TRANSCRIBE_ERR_ABORTED;
+     }
+@@ -775,6 +791,25 @@ transcribe_status run(transcribe_session *          session,
+         lang_prefix_ptr = &choice.common;
+     }
+
++    // Restricted language selection needs fresh prefill logits each time.
++    // For auto, seed only a language that the previous decode actually saw.
++    std::vector<int32_t> carry;
++    if (preview && !choice.active) {
++        carry = continuation(cm->tok, *preview);
++        if (!carry.empty() && !lang_prefix_ptr) {
++            if (cc->detected_language.empty() ||
++                encode_language_prefix(cm->tok, cc->detected_language.c_str(), lang_prefix_ids) != TRANSCRIBE_OK) {
++                carry.clear();
++            } else {
++                lang_prefix_ptr = &lang_prefix_ids;
++            }
++        }
++    }
++    const std::string carried_language = cc->detected_language;
++    cc->detected_language.clear();
++    cc->language_allowed_mass = NAN;
++    cc->language_fell_back    = false;
++
+     transcribe::debug::init();
+
+     // Mel front-end.
+@@ -793,6 +828,9 @@ transcribe_status run(transcribe_session *          session,
+         return mst;
+     }
+     cc->t_mel_us = ggml_time_us() - t_mel_start;
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
+
+     // Dump the post-frontend mel in the reference's contract shape
+     // [n_mels, T_mel]. The batched graph input is a reshaped view of
+@@ -870,20 +908,36 @@ transcribe_status run(transcribe_session *          session,
+     }
+
+     // Conv subsampler, in passes of up to kConvPassChunks chunks.
+-    std::vector<float> subsample_host;
++    std::vector<float> fresh_subsample;
++    auto &             subsample_host = preview ? preview->conv.output : fresh_subsample;
++    int                first_changed  = 0;
+     int64_t            t_subsample_us = 0;
+     {
+         std::vector<float> mel_batched;
+         pack_mel_chunks(cc->mel_buf.data(), mel_n_mels, mel_n_frames, timing, mel_batched);
+         const int64_t t_sub0 = ggml_time_us();
+-        if (const transcribe_status st = run_subsample(cc, cm, mel_batched.data(), timing.n_chunks, subsample_host);
++        if (preview) {
++            const size_t in_block  = static_cast<size_t>(timing.mel_per_chunk) * mel_n_mels;
++            const size_t out_block = static_cast<size_t>(cm->hparams.enc_d_model) * aftercnn_len(timing.mel_per_chunk);
++            first_changed          = static_cast<int>(preview->conv.reusable(mel_batched, in_block, out_block));
++            // Until all passes complete, even a partial write invalidates the old key.
++            preview->conv.packed.clear();
++        }
++        if (const transcribe_status st =
++                run_subsample(cc, cm, mel_batched.data(), timing.n_chunks, subsample_host, first_changed);
+             st != TRANSCRIBE_OK) {
+             return st;
+         }
++        if (preview) {
++            preview->conv.packed.swap(mel_batched);
++        }
+         t_subsample_us = ggml_time_us() - t_sub0;
+     }
+
+     // Build encoder graph.
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
+     EncoderBuild eb = build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, timing, cc->encoder_use_flash);
+     if (eb.graph == nullptr || eb.out == nullptr) {
+         return TRANSCRIBE_ERR_GGUF;
+@@ -914,6 +968,9 @@ transcribe_status run(transcribe_session *          session,
+         return TRANSCRIBE_ERR_BACKEND;
+     }
+     cc->t_encode_us = ggml_time_us() - t_enc_start + t_subsample_us;
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
+
+     // Dump encoder intermediates.
+     auto try_dump = [](const char * name, ggml_tensor * t, const char * stage) {
+@@ -959,6 +1016,15 @@ transcribe_status run(transcribe_session *          session,
+         return st;
+     }
+     build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, lang_prefix_ptr, prompt_ids, audio_positions);
++    // Preserve the original system prompt, vocabulary and generation reserve.
++    // Discard the optional continuation first if the context is tight.
++    if (prompt_ids.size() + carry.size() + k_gen_reserve > static_cast<size_t>(ceiling)) {
++        carry.clear();
++    }
++    prompt_ids.insert(prompt_ids.end(), carry.begin(), carry.end());
++    if (preview && lang_prefix_ptr && !choice.active && (!params->language || !params->language[0])) {
++        cc->detected_language = carried_language;
++    }
+     const int T_prompt   = static_cast<int>(prompt_ids.size());
+     const int prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
+     const int suffix_len = T_prompt - prefix_len - T_enc;
+@@ -976,8 +1042,14 @@ transcribe_status run(transcribe_session *          session,
+         return TRANSCRIBE_ERR_INPUT_TOO_LONG;
+     }
+
+-    const int max_new = transcribe::pick_decode_budget(
++    int max_new = transcribe::pick_decode_budget(
+         transcribe::predict_transcript_tokens(T_enc, cm->limits.ms_per_audio_token), k_gen_reserve, T_prompt, ceiling);
++    if (preview) {
++        // A short, ambiguous onset must not monopolize the decoder. Include
++        // room for a language header, rollback, and bursts after a slow feed.
++        const int fresh = carry.empty() ? n_samples : n_samples - static_cast<int>(preview->last_decoded);
++        max_new         = std::min(max_new, 24 + fresh / 640);
++    }
+
+     // KV cache init (grow-to-fit, clamped to the context ceiling). Size to
+     // hold prompt + decode budget, rounded up to a power of two (the step
+@@ -1010,13 +1082,14 @@ transcribe_status run(transcribe_session *          session,
+         }
+     } else {
+         // Clear stale positions for a fresh prefill.
+-        if (cc->kv_cache.buffer != nullptr) {
++        if (!cc->kv_pristine && cc->kv_cache.buffer != nullptr) {
+             ggml_backend_buffer_clear(cc->kv_cache.buffer, 0);
+         }
+         cc->kv_cache.n    = 0;
+         cc->kv_cache.head = 0;
+     }
+
++    cc->kv_pristine         = false;
+     // Prefill graph. slice_last false: last block's FFN + final norm run on
+     // every position (needed for dump parity). true: slice to just the final
+     // position before the last FFN (llama.cpp's inp_out_ids trick, ~25 ms).
+@@ -1067,7 +1140,10 @@ transcribe_status run(transcribe_session *          session,
+     }
+
+     const int64_t t_prefill_compute_start = ggml_time_us();
+-    t_prefill_build_us                    = t_prefill_compute_start - t_prefill_build_start;
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
++    t_prefill_build_us = t_prefill_compute_start - t_prefill_build_start;
+     if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, pb.graph); gs != GGML_STATUS_SUCCESS) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr run: prefill graph compute failed (%d)", static_cast<int>(gs));
+         return TRANSCRIBE_ERR_BACKEND;
+@@ -1162,6 +1238,10 @@ transcribe_status run(transcribe_session *          session,
+     if (sb.graph == nullptr || sb.out == nullptr) {
+         return TRANSCRIBE_ERR_GGUF;
+     }
++    // Tag only the single-position greedy head for this exact model.
++    if (cm->variant == "qwen3-asr-0.6b") {
++        ggml_set_name(sb.out, "qwen3_asr.0_6b.step.argmax");
++    }
+     ggml_backend_sched_reset(cc->sched);
+     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, sb.graph, "qwen3_asr")) {
+         transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+@@ -1184,6 +1264,9 @@ transcribe_status run(transcribe_session *          session,
+     const int64_t t_step_loop_start = ggml_time_us();
+     bool          repeating         = false;
+     while (next_tok != eos_id && static_cast<int32_t>(generated_ids.size()) < max_new && cur_past + 1 <= max_n_kv) {
++        if (cc->poll_abort()) {
++            return TRANSCRIBE_ERR_ABORTED;
++        }
+         const int64_t t_set0 = ggml_time_us();
+
+         ggml_backend_tensor_set(sb.input_id_in, &next_tok, 0, sizeof(int32_t));
+@@ -1246,6 +1329,12 @@ transcribe_status run(transcribe_session *          session,
+         transcribe::trim_repetition_at_budget_stop(generated_ids, "qwen3_asr run");
+     }
+
++    if (preview && (repeating || cc->was_truncated)) {
++        // Keep the last readable snapshot. Never display a runaway suffix.
++        cc->detected_language = carried_language;
++        return cc->truncation_status();
++    }
++
+     // Map granular counters to the debug-print shape. With graph reuse all
+     // per-step overhead collapses to tensor_set; build/alloc/ctx_reset are
+     // amortized in t_step_build_once_us.
+@@ -1258,6 +1347,30 @@ transcribe_status run(transcribe_session *          session,
+         generated_ids.pop_back();
+     }
+
++    if (preview) {
++        // With auto detection the language envelope is parsed below but
++        // never included in the text tokens retained for the next prefill.
++        std::vector<int32_t> envelope;
++        if (!lang_prefix_ptr) {
++            const auto marker = std::find(generated_ids.begin(), generated_ids.end(), cm->tok.find("<asr_text>"));
++            if (marker == generated_ids.end()) {
++                generated_ids.clear();
++            } else {
++                envelope.assign(generated_ids.begin(), marker + 1);
++                generated_ids.erase(generated_ids.begin(), marker + 1);
++                if (!valid_preview(cm->tok.decode(envelope.data(), static_cast<int>(envelope.size())))) {
++                    envelope.clear();
++                    generated_ids.clear();
++                }
++            }
++        }
++        trim_preview(cm->tok, generated_ids);
++        carry.insert(carry.end(), generated_ids.begin(), generated_ids.end());
++        preview->previous = std::move(carry);
++        generated_ids     = std::move(envelope);
++        generated_ids.insert(generated_ids.end(), preview->previous.begin(), preview->previous.end());
++    }
++
+     // Decode generated ids to text (Tokenizer::decode handles the "gpt2"
+     // byte-level inversion natively).
+     std::string raw_text = cm->tok.decode(generated_ids.data(), static_cast<int>(generated_ids.size()));
+@@ -1292,13 +1405,23 @@ transcribe_status run(transcribe_session *          session,
+         transcript_text = raw_text.substr(sep + std::strlen("<asr_text>"));
+     }
+
++    // A model asked to finish a fragment tends to put a full stop on
++    // every partial word. Suppress just that provisional terminator. Keep
++    // token history, embedded punctuation and the authoritative final intact.
++    if (preview && transcript_text.size() >= 3 &&
++        transcript_text.compare(transcript_text.size() - 3, 3, "\xE3\x80\x82") == 0) {
++        transcript_text.resize(transcript_text.size() - 3);
++    }
+     // Write full_text + a single segment (no timestamps; TIMESTAMPS_NONE).
+     cc->t_decode_us = ggml_time_us() - t_dec_start;
+
+     // Optional perf breakdown (finer split than the public mel/encode/decode
+     // timings), gated on env var.
+     if (transcribe::env::flag("TRANSCRIBE_PERF_DEBUG")) {
+-        const double ms     = 1.0 / 1000.0;
++        const double ms = 1.0 / 1000.0;
++        log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG, "qwen3_asr conv: %s cached=%d total=%d elapsed_us=%lld",
++                preview ? "preview" : "offline", first_changed, timing.n_chunks,
++                static_cast<long long>(t_subsample_us));
+         const double sum_ms = (cc->t_mel_us + t_enc_build_us + cc->t_encode_us + t_enc_d2h_us + t_prefill_build_us +
+                                t_prefill_compute_us + t_prefill_logits_us + t_step_loop_us) *
+                               ms;
+@@ -1335,6 +1458,7 @@ transcribe_status run(transcribe_session *          session,
+     cc->full_text   = transcript_text;
+     cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
+     cc->has_result  = true;
++    cc->segments.clear();
+     transcribe_session::SegmentEntry seg{};
+     seg.text  = transcript_text;
+     seg.t0_ms = 0;
+@@ -1346,6 +1470,15 @@ transcribe_status run(transcribe_session *          session,
+     return cc->truncation_status();
+ }
+
++namespace {
++
++transcribe_status run(transcribe_session *          session,
++                      const float *                 pcm,
++                      int                           n_samples,
++                      const transcribe_run_params * params) {
++    return decode_audio(session, pcm, n_samples, params, nullptr);
++}
++
+ // ===========================================================================
+ // Offline batched decode (transcribe_run_batch)
+ // ===========================================================================
+@@ -2015,10 +2148,10 @@ extern const Arch arch = {
+     /* .run              = */ run,
+     /* .run_batch        = */ run_batch,
+     /* .stream_validate  = */ nullptr,
+-    /* .stream_begin     = */ nullptr,
+-    /* .stream_feed      = */ nullptr,
+-    /* .stream_finalize  = */ nullptr,
+-    /* .stream_reset     = */ nullptr,
++    /* .stream_begin     = */ stream_begin,
++    /* .stream_feed      = */ stream_feed,
++    /* .stream_finalize  = */ stream_finalize,
++    /* .stream_reset     = */ stream_reset,
+     /* .accepts_ext_kind = */ nullptr,
+ };
+
+diff --git a/src/arch/qwen3_asr/qwen3_asr.h b/src/arch/qwen3_asr/qwen3_asr.h
+index 73b5634ba22c8b6340cade53e95f8946e5fa6a0e..3fcd0f112be8a70c4297220dd80d95644d5d69de 100644
+--- a/src/arch/qwen3_asr/qwen3_asr.h
++++ b/src/arch/qwen3_asr/qwen3_asr.h
+@@ -9,6 +9,7 @@
+ #include "causal_lm/causal_lm.h"
+ #include "ggml-backend.h"
+ #include "ggml.h"
++#include "stream.h"
+ #include "transcribe-backend.h"
+ #include "transcribe-load-common.h"
+ #include "transcribe-mel.h"
+@@ -96,7 +97,11 @@ struct QwenAsrModel final : public transcribe_model {
+ };
+
+ struct QwenAsrSession final : public transcribe_session {
++    PreviewState                   preview;
+     transcribe::causal_lm::KvCache kv_cache;
++    // kv_init zeroes the entire allocation. Clear again only after a graph
++    // could have written to it, including an interrupted prefill.
++    bool                           kv_pristine = true;
+
+     // Batched KV cache for offline transcribe_run_batch (n_batch slabs).
+     // Allocated/resized lazily by run_batch; freed in the destructor.
+diff --git a/src/arch/qwen3_asr/stream.cpp b/src/arch/qwen3_asr/stream.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b83f69f0975f8368fc820bff3b91b884d76280f
+--- /dev/null
++++ b/src/arch/qwen3_asr/stream.cpp
+@@ -0,0 +1,101 @@
++// Streaming adapter for the standard, full-attention Qwen3-ASR 0.6B.
++// Only the engine owns the model/session. One stream retains PCM and text,
++// while every preview and final calls the shared private decoder directly.
++#include "stream.h"
++
++#include "ggml.h"
++#include "qwen3_asr.h"
++
++namespace transcribe::qwen3_asr {
++
++void stream_reset(transcribe_session * session) {
++    static_cast<QwenAsrSession *>(session)->preview = {};
++}
++
++transcribe_status stream_begin(transcribe_session *          session,
++                               const transcribe_run_params * params,
++                               const transcribe_stream_params *) {
++    stream_reset(session);
++    auto & state        = static_cast<QwenAsrSession *>(session)->preview;
++    // The dispatcher owns all pointed-to language and vocabulary strings,
++    // but a family extension would only be borrowed for the begin call.
++    state.params        = *params;
++    state.params.family = nullptr;
++    session->batch_results.clear();
++    if (session->stream_commit_policy == TRANSCRIBE_STREAM_COMMIT_AUTO) {
++        session->stream_commit_policy = TRANSCRIBE_STREAM_COMMIT_ON_FINALIZE;
++    }
++    return TRANSCRIBE_OK;
++}
++
++static void report_progress(QwenAsrSession * cc, transcribe_stream_update * update, bool final) {
++    cc->stream_audio_input_us     = static_cast<int64_t>(cc->preview.pcm.size()) * 1000000 / 16000;
++    cc->stream_audio_committed_us = final ? cc->stream_audio_input_us : 0;
++    if (update) {
++        update->input_received_ms  = cc->stream_audio_input_us / 1000;
++        update->audio_committed_ms = cc->stream_audio_committed_us / 1000;
++        update->buffered_ms        = update->input_received_ms - update->audio_committed_ms;
++    }
++}
++
++transcribe_status stream_feed(transcribe_session *       session,
++                              const float *              pcm,
++                              int                        n_samples,
++                              transcribe_stream_update * update) {
++    auto * cc    = static_cast<QwenAsrSession *>(session);
++    auto & state = cc->preview;
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
++    if (static_cast<size_t>(n_samples) > PreviewState::max_samples - state.pcm.size()) {
++        return TRANSCRIBE_ERR_INPUT_TOO_LONG;
++    }
++    state.pcm.insert(state.pcm.end(), pcm, pcm + n_samples);
++    report_progress(cc, update, false);
++    const size_t ready = state.ready();
++    if (ready == 0) {
++        return TRANSCRIBE_OK;
++    }
++    if (!state.has_activity(ready)) {
++        state.next = ready + PreviewState::quantum;
++        return TRANSCRIBE_OK;
++    }
++    const int64_t start  = ggml_time_us();
++    const auto    status = decode_audio(cc, state.pcm.data(), static_cast<int>(ready), &state.params, &state);
++    state.advance(ready, ggml_time_us() - start);
++    // Never seed the next prompt from an incomplete or looping hypothesis.
++    if (status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION) {
++        state.previous.clear();
++        cc->was_truncated = cc->stopped_on_repetition = false;
++        return TRANSCRIBE_OK;
++    } else if (status != TRANSCRIBE_OK) {
++        return status;
++    }
++    ++cc->stream_revision;  // the single segment's time span has advanced
++    return TRANSCRIBE_OK;
++}
++
++transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update) {
++    auto * cc    = static_cast<QwenAsrSession *>(session);
++    auto & state = cc->preview;
++    if (cc->poll_abort()) {
++        return TRANSCRIBE_ERR_ABORTED;
++    }
++    const auto & hp = static_cast<QwenAsrModel *>(cc->model)->hparams;
++    // No complete frontend frame (including the centered reflect pad).
++    // Accept even a one-sample recording without fabricating padded speech.
++    if (state.pcm.size() > static_cast<size_t>(hp.fe_n_fft / 2)) {
++        const auto status =
++            decode_audio(cc, state.pcm.data(), static_cast<int>(state.pcm.size()), &state.params, nullptr);
++        if (status != TRANSCRIBE_OK) {
++            return status;
++        }
++    }
++    cc->n_committed_segments = static_cast<int32_t>(cc->segments.size());
++    ++cc->stream_revision;
++    report_progress(cc, update, true);
++    stream_reset(session);
++    return TRANSCRIBE_OK;
++}
++
++}  // namespace transcribe::qwen3_asr
+diff --git a/src/arch/qwen3_asr/stream.h b/src/arch/qwen3_asr/stream.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..32d7dde15c3e930f0c71df4bcc4971cc0e880f45
+--- /dev/null
++++ b/src/arch/qwen3_asr/stream.h
+@@ -0,0 +1,187 @@
++// Session-local replay state for the full-attention Qwen3-ASR encoder.
++#pragma once
++
++#include "transcribe-tokenizer.h"
++#include "transcribe.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace transcribe::qwen3_asr {
++
++// The convolution front end handles each packed mel block independently.
++// The encoder after it attends to the whole utterance and is never cached.
++// Compare the actual normalized, padded input. A new peak can renormalize
++// early frames, and the old last window may have had a reflected edge.
++struct PreviewConvolutions {
++    std::vector<float> packed;
++    std::vector<float> output;
++
++    size_t reusable(const std::vector<float> & input, size_t in_block, size_t out_block) const {
++        if (!in_block || !out_block) {
++            return 0;
++        }
++        const size_t limit = std::min({ input.size() / in_block, packed.size() / in_block, output.size() / out_block });
++        size_t       n     = 0;
++        while (n < limit &&
++               std::memcmp(input.data() + n * in_block, packed.data() + n * in_block, in_block * sizeof(float)) == 0) {
++            ++n;
++        }
++        return n;
++    }
++};
++
++struct PreviewState {
++    static constexpr size_t frame       = 320;         // 20 ms, independent of the caller's PCM boundaries
++    static constexpr size_t quantum     = 2 * frame;
++    static constexpr size_t chunk       = 28 * frame;  // first hypothesis at 560 ms
++    static constexpr size_t hop         = 16 * frame;  // then 320 ms while the device keeps up
++    // Bound the PCM, bidirectional attention and quadratic prefill mask.
++    // The host retains the original recording for longer offline dictations.
++    static constexpr size_t max_samples = 120 * 16000;
++    static constexpr size_t rollback    = 5;
++
++    transcribe_run_params params{};
++    std::vector<float>    pcm;
++    std::vector<int32_t>  previous;
++    PreviewConvolutions   conv;
++    size_t                rounds        = 0;
++    size_t                next          = chunk;
++    size_t                analyzed      = 0;
++    size_t                onset         = 0;
++    size_t                active_frames = 0;
++    size_t                last_activity = 0;
++    size_t                last_decoded  = 0;
++    float                 noise_power   = 1.0f;
++
++    // At most one decode per call, even if the producer caught up in a burst.
++    size_t ready() const { return pcm.size() < next ? 0 : pcm.size() / quantum * quantum; }
++
++    // Only gate previews. Nothing is discarded from the captured audio. Wait
++    // for an actual onset rather than decoding a key click or a long pre-roll.
++    // A changing low-level signal can still pass well below the strong gate.
++    bool has_activity(size_t end) {
++        while (analyzed + frame <= end) {
++            double sum = 0.0, squares = 0.0;
++            for (size_t i = analyzed; i < analyzed + frame; ++i) {
++                const double x = pcm[i];
++                sum += x;
++                squares += x * x;
++            }
++            const float power = static_cast<float>((squares - sum * sum / frame) / frame);
++            analyzed += frame;
++            if (power > 1.0e-8f) {
++                noise_power = std::min(noise_power, power);
++            }
++            if (power >= 6.4e-5f || (power >= 2.56e-6f && power >= 12.0f * noise_power)) {
++                if (active_frames < 3 && analyzed > last_activity + 4 * frame) {
++                    active_frames = 0;
++                }
++                if (active_frames == 0) {
++                    onset = analyzed - frame;
++                }
++                ++active_frames;
++                last_activity = analyzed;
++            }
++        }
++        // A 360 ms lead-in from the first speech frame lets a delayed start
++        // accumulate enough phonemes, without waiting for another full hop.
++        return active_frames >= 3 && end >= onset + 18 * frame && last_activity + hop > last_decoded;
++    }
++
++    void advance(size_t decoded, int64_t cost_us) {
++        ++rounds;
++        last_decoded         = decoded;
++        // Preserve onset cadence. Then budget 11 ms of preview inference
++        // per 40 ms of speech, capped so cold shader work cannot cause a
++        // multi-second pause. A feed always consumes the latest audio.
++        const int64_t budget = decoded < 2 * 16000 ? 16000 : 11000;
++        const size_t  quanta =
++            static_cast<size_t>(std::clamp<int64_t>((cost_us + budget - 1) / budget, hop / quantum, 30));
++        next = decoded + quanta * quantum;
++    }
++};
++
++// GPT-2 BPE tokens can split a scalar. Never insert a replacement character,
++// NUL, invalid sequence or an incomplete suffix into the next chat prompt.
++inline bool valid_preview(const std::string & s) {
++    for (size_t i = 0; i < s.size();) {
++        const uint8_t b = static_cast<uint8_t>(s[i++]);
++        if (b == 0) {
++            return false;
++        }
++        if (b < 0x80) {
++            continue;
++        }
++        const size_t n = b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
++        if (b < 0xc2 || b > 0xf4 || s.size() - i < n) {
++            return false;
++        }
++        const uint8_t c = static_cast<uint8_t>(s[i]);
++        if ((b == 0xe0 && c < 0xa0) || (b == 0xed && c >= 0xa0) || (b == 0xf0 && c < 0x90) ||
++            (b == 0xf4 && c >= 0x90) || (b == 0xef && c == 0xbf && static_cast<uint8_t>(s[i + 1]) == 0xbd)) {
++            return false;
++        }
++        for (size_t j = 0; j < n; ++j) {
++            if ((static_cast<uint8_t>(s[i++]) & 0xc0) != 0x80) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// Only retain text tokens. The language envelope, when present, is supplied
++// separately by the caller. Keep token ids rather than re-tokenizing bytes.
++inline void trim_preview(const Tokenizer & tok, std::vector<int32_t> & ids) {
++    const auto end = std::find_if(ids.begin(), ids.end(), [&](int32_t id) {
++        if (id < 0 || id >= tok.n_tokens()) {
++            return true;
++        }
++        const auto & piece = tok.token(id);
++        return id == tok.eos_id() || id == tok.bos_id() || tok.is_strippable_special(id) || piece == "<asr_text>" ||
++               piece.rfind("<|", 0) == 0;
++    });
++    ids.erase(end, ids.end());
++    // A scalar spans at most four bytes. Interior corruption discards the
++    // hypothesis instead of repeatedly decoding a long invalid prefix.
++    for (int retry = 0; retry < 4 && !ids.empty(); ++retry) {
++        if (valid_preview(tok.decode(ids.data(), static_cast<int>(ids.size())))) {
++            return;
++        }
++        ids.pop_back();
++    }
++    ids.clear();
++}
++
++inline std::vector<int32_t> continuation(const Tokenizer & tok, const PreviewState & preview) {
++    if (preview.rounds < 2 || preview.previous.size() <= PreviewState::rollback) {
++        return {};
++    }
++    std::vector<int32_t> ids(preview.previous.begin(), preview.previous.end() - PreviewState::rollback);
++    trim_preview(tok, ids);
++    return ids;
++}
++
++// Internal entry shared by offline and streaming. Passing nullptr as the
++// last argument always performs an authoritative decode from the audio.
++transcribe_status decode_audio(transcribe_session *          session,
++                               const float *                 pcm,
++                               int                           n_samples,
++                               const transcribe_run_params * params,
++                               PreviewState *                preview);
++
++void              stream_reset(transcribe_session * session);
++transcribe_status stream_begin(transcribe_session *             session,
++                               const transcribe_run_params *    params,
++                               const transcribe_stream_params * stream_params);
++transcribe_status stream_feed(transcribe_session *       session,
++                              const float *              pcm,
++                              int                        n_samples,
++                              transcribe_stream_update * update);
++transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update);
++
++}  // namespace transcribe::qwen3_asr
+diff --git a/src/transcribe-asr.cpp b/src/transcribe-asr.cpp
+index 764130a4bb06054313e8e147cd982514c159b035..5bb3cdffe55fe06aa5d3bd5f008bea1ba271d02e 100644
+--- a/src/transcribe-asr.cpp
++++ b/src/transcribe-asr.cpp
+@@ -447,6 +447,10 @@ static StreamStablePrefixImpl stream_stable_prefix_impl_for_arch(const transcrib
+         // Parakeet publishes native committed chunks; agreement_n does not
+         // add useful evidence on top of the family-provided boundary.
+         { "parakeet",            StreamStablePrefixImpl::FamilyNativeCommit   },
++        // Qwen re-encodes all audio at finalize. Repeated small feeds are
++        // not independent evidence of agreement. Only the final segment
++        // is irrevocable, even when STABLE_PREFIX is requested explicitly.
++        { "qwen3_asr",           StreamStablePrefixImpl::FamilyNativeCommit   },
+         // Moonshine re-decodes the full prefix and its family boundary is
+         // token-id agreement; the family applies stable_prefix_agreement_n.
+         { "moonshine_streaming", StreamStablePrefixImpl::FamilyTokenAgreement },
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7d467abbe703ff41531b3763f343502f8c01b594..039584bb78b3508857e7d64c989272a0c33f6eae 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -506,7 +506,13 @@ add_test(NAME transcribe_run_dispatch_unit
+ # lookahead) and TURN roles
+ # -----------------------------------------------------------------------------
+
+-foreach(_t role_resolve run_on_threads nonfinite_input stream_hook_throw diarize_dispatch langid_dispatch vad_segments vad_lookahead turn_dispatch)
++if (TARGET transcribe-common-example)
++    add_executable(transcribe_qwen3_stream_replay EXCLUDE_FROM_ALL qwen3_stream_replay.cpp)
++    target_link_libraries(transcribe_qwen3_stream_replay PRIVATE transcribe transcribe-common-example)
++    transcribe_apply_warnings(transcribe_qwen3_stream_replay)
++endif()
++
++foreach(_t role_resolve run_on_threads nonfinite_input stream_hook_throw qwen3_preview diarize_dispatch langid_dispatch vad_segments vad_lookahead turn_dispatch)
+     add_executable(transcribe_${_t}_unit ${_t}_unit.cpp)
+     target_link_libraries(transcribe_${_t}_unit PRIVATE transcribe)
+     target_include_directories(transcribe_${_t}_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
+diff --git a/tests/qwen3_preview_unit.cpp b/tests/qwen3_preview_unit.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a405ce0e02d8fe0443a0e2819974b5582bf97848
+--- /dev/null
++++ b/tests/qwen3_preview_unit.cpp
+@@ -0,0 +1,246 @@
++// Pure replay-state and tokenizer-boundary checks. No model files are needed.
++#include "arch/qwen3_asr/stream.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++namespace {
++
++using transcribe::Tokenizer;
++using transcribe::qwen3_asr::continuation;
++using transcribe::qwen3_asr::PreviewState;
++using transcribe::qwen3_asr::trim_preview;
++using transcribe::qwen3_asr::valid_preview;
++using Ids = std::vector<int32_t>;
++
++int failures = 0;
++
++#define CHECK(condition)                                                              \
++    do {                                                                              \
++        if (!(condition)) {                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
++            ++failures;                                                               \
++        }                                                                             \
++    } while (0)
++
++enum Token : int32_t {
++    word,
++    tail,
++    han_lead,
++    han_middle,
++    han_end,
++    scalar4_lead,
++    scalar4_second,
++    scalar4_third,
++    scalar4_end,
++    bad_byte,
++    replacement,
++    nul,
++    begin,
++    end,
++    unknown,
++    unknown_piece,
++    asr_text,
++    chat_tag,
++};
++
++void test_utf8_validation() {
++    CHECK(valid_preview(""));
++    CHECK(valid_preview("plain ASCII"));
++    CHECK(valid_preview("\xC2\xA2\xE4\xB8\xAD\xF0\x9F\x8E\x99"));
++    CHECK(valid_preview("\xF4\x8F\xBF\xBF"));   // U+10FFFF
++    CHECK(!valid_preview(std::string("a\0b", 3)));
++    CHECK(!valid_preview("\xEF\xBF\xBD"));      // Replacement scalar
++    CHECK(!valid_preview("\x80"));              // Stray continuation byte
++    CHECK(!valid_preview("\xC0\xAF"));          // Overlong two-byte form
++    CHECK(!valid_preview("\xE0\x9F\x80"));      // Overlong three-byte form
++    CHECK(!valid_preview("\xF0\x8F\xBF\xBF"));  // Overlong four-byte form
++    CHECK(!valid_preview("\xED\xA0\x80"));      // Surrogate
++    CHECK(!valid_preview("\xF4\x90\x80\x80"));  // Above U+10FFFF
++    CHECK(!valid_preview("\xF5\x80\x80\x80"));  // Unknown leading byte
++    CHECK(!valid_preview("\xE4!\xAD"));         // Invalid continuation byte
++    CHECK(!valid_preview("\xE4\xB8"));          // Truncated scalar
++}
++
++void test_trim(const Tokenizer & tok) {
++    const Ids valid = { word, han_lead, han_middle, han_end, scalar4_lead, scalar4_second, scalar4_third, scalar4_end };
++    Ids       complete = valid;
++    trim_preview(tok, complete);
++    CHECK(complete == valid);
++    CHECK(tok.decode(complete.data(), static_cast<int>(complete.size())) == "hello \xE4\xB8\xAD\xF0\x9F\x8E\x99");
++
++    Ids incomplete = { word, scalar4_lead, scalar4_second, scalar4_third };
++    trim_preview(tok, incomplete);
++    CHECK((incomplete == Ids{ word }));
++
++    const Ids boundaries = { begin, end, unknown, unknown_piece, asr_text, chat_tag, -1, tok.n_tokens() };
++    for (const int32_t boundary : boundaries) {
++        Ids ids = { word, boundary, tail };
++        trim_preview(tok, ids);
++        CHECK((ids == Ids{ word }));
++    }
++
++    // Stopping at a tag may uncover an unfinished scalar immediately before it.
++    Ids incomplete_before_tag = { word, han_lead, han_middle, chat_tag, han_end };
++    trim_preview(tok, incomplete_before_tag);
++    CHECK((incomplete_before_tag == Ids{ word }));
++
++    for (const int32_t invalid : Ids{ bad_byte, replacement, nul }) {
++        Ids ids = { word, invalid };
++        trim_preview(tok, ids);
++        CHECK((ids == Ids{ word }));
++    }
++
++    Ids invalid_interior = { word, bad_byte, tail, tail, tail, tail };
++    trim_preview(tok, invalid_interior);
++    CHECK(invalid_interior.empty());
++}
++
++void test_continuation(const Tokenizer & tok) {
++    constexpr auto chunk      = PreviewState::chunk;
++    const Ids      expected   = { word, han_lead, han_middle, han_end };
++    const Ids      hypothesis = { word,         han_lead,       han_middle,    han_end,    tail,
++                                  scalar4_lead, scalar4_second, scalar4_third, scalar4_end };
++    PreviewState   state;
++    state.previous = hypothesis;
++    CHECK(continuation(tok, state).empty());  // First decode
++    state.advance(chunk, 0);
++    CHECK(continuation(tok, state).empty());  // Second decode
++    state.advance(2 * chunk, 0);
++    CHECK(continuation(tok, state) == expected);
++    CHECK(state.previous == hypothesis);
++
++    state.previous = { word, tail, tail, tail, tail };
++    CHECK(continuation(tok, state).empty());
++
++    // A five-token rollback can split a complete scalar in the source hypothesis.
++    state.previous = { word, han_lead, han_middle, han_end, tail, tail, tail, tail };
++    CHECK((continuation(tok, state) == Ids{ word }));
++}
++
++void test_scheduler() {
++    constexpr auto chunk = PreviewState::chunk;
++    PreviewState   state;
++    CHECK(state.ready() == 0);
++    state.pcm.resize(chunk - 1);
++    CHECK(state.ready() == 0);
++    state.pcm.push_back(0.0f);
++    CHECK(state.ready() == chunk);
++
++    CHECK(chunk == 8960 && PreviewState::hop == 5120);
++    CHECK(!state.has_activity(chunk));
++    state.advance(chunk, 45000);
++    CHECK(state.rounds == 1 && state.next == chunk + PreviewState::hop);
++    CHECK(state.ready() == 0);
++    state.pcm.resize(state.next - 1);
++    CHECK(state.ready() == 0);
++    state.pcm.push_back(0.0f);
++    CHECK(state.ready() == chunk + PreviewState::hop);
++
++    const size_t burst = chunk + 7 * PreviewState::hop;
++    state.pcm.resize(burst + 137);
++    CHECK(state.ready() == burst);
++    state.advance(burst, 256000);
++    CHECK(state.next == burst + 24 * PreviewState::quantum);
++    state.advance(state.next, 8000000);
++    CHECK(state.next == burst + 24 * PreviewState::quantum + 19200);
++    CHECK(state.last_decoded == burst + 24 * PreviewState::quantum);
++    state.previous = { word };
++    state          = {};
++    CHECK(state.pcm.empty());
++    CHECK(state.previous.empty());
++    CHECK(state.rounds == 0);
++    CHECK(state.next == chunk);
++    CHECK(state.analyzed == 0 && state.last_decoded == 0);
++    CHECK(state.ready() == 0);
++}
++
++void test_conv_reuse() {
++    PreviewState state;
++    auto &       cache = state.conv;
++    cache.packed       = { 0, 1, 2, 3, 4, 0 };
++    cache.output       = { 1, 2, 3 };
++    // Only identical normalized input, including tail padding, is reusable.
++    CHECK(cache.reusable({ 0, 1, 2, 3, 4, 0, 6, 7 }, 2, 1) == 3);
++    CHECK(cache.reusable({ 0, 1, 2, 3, 4, 5 }, 2, 1) == 2);
++    CHECK(cache.reusable({ 0, 1, 2, 5, 4, 0 }, 2, 1) == 1);
++    CHECK(cache.reusable({ 1, 1, 2, 3, 4, 0 }, 2, 1) == 0);
++    CHECK(cache.reusable({ -0.0f, 1, 2, 3, 4, 0 }, 2, 1) == 0);
++    CHECK(cache.reusable({ 0, 1, 2 }, 2, 1) == 1);
++    CHECK(cache.reusable(cache.packed, 2, 2) == 1);
++    cache.packed.clear();
++    CHECK(cache.reusable({ 0, 1, 2, 3, 4, 0 }, 2, 1) == 0);
++    state = {};
++    CHECK(state.conv.output.empty() && state.conv.packed.empty());
++}
++
++void test_speech_gate() {
++    PreviewState s;
++    const auto   append = [&](size_t frames, float scale) {
++        for (size_t frame = 0; frame < frames; ++frame) {
++            for (size_t i = 0; i < PreviewState::frame; ++i) {
++                s.pcm.push_back(0.02f + (i % 80 < 40 ? scale : -scale));
++            }
++        }
++        return s.has_activity(s.pcm.size());
++    };
++    CHECK(!append(60, 0));      // pre-roll and DC
++    CHECK(!append(8, 0.004f));  // steady background
++    CHECK(!append(1, 0.12f));   // one loud key click
++    CHECK(!append(15, 0));
++    CHECK(!append(16, 0.03f));  // hold until enough phonemes
++    CHECK(append(2, 0.03f));
++    s.advance(s.pcm.size(), 42000);
++    CHECK(append(16, 0.0f));   // let the last word settle once
++    s.advance(s.pcm.size(), 42000);
++    CHECK(!append(16, 0.0f));  // do not spend cycles in silence
++    CHECK(append(4, 0.04f));   // speech resumes
++    s = {};
++    CHECK(!append(15, 0.0004f));
++    CHECK(append(20, 0.0020f));  // soft but above the measured floor
++}
++
++}  // namespace
++
++int main() {
++    Tokenizer                     tok;
++    Tokenizer::DecodeOnlySpecials specials;
++    specials.bos_id   = begin;
++    specials.eos_id   = end;
++    specials.unk_id   = unknown;
++    const auto loaded = tok.load_decode_only_raw_bytes(
++        {
++            "hello ",
++            "tail",
++            "\xE4",
++            "\xB8",
++            "\xAD",
++            "\xF0",
++            "\x9F",
++            "\x8E",
++            "\x99",
++            "\xFF",
++            "\xEF\xBF\xBD",
++            std::string(1, '\0'),
++            "start",
++            "stop",
++            "missing",
++            "<unk>",
++            "<asr_text>",
++            "<|im_start|>",
++        },
++        specials);
++    CHECK(loaded == TRANSCRIBE_OK);
++    if (loaded == TRANSCRIBE_OK) {
++        test_utf8_validation();
++        test_trim(tok);
++        test_continuation(tok);
++        test_scheduler();
++        test_conv_reuse();
++        test_speech_gate();
++    }
++    return failures == 0 ? 0 : 1;
++}
+diff --git a/tests/qwen3_stream_replay.cpp b/tests/qwen3_stream_replay.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab70f9b7e4d2aa7394aeb16ca97a9f500f926556
+--- /dev/null
++++ b/tests/qwen3_stream_replay.cpp
+@@ -0,0 +1,214 @@
++// File-only Qwen3-ASR stream acceptance test. No microphone, network or user profile.
++// Usage: transcribe_qwen3_stream_replay model.gguf audio.wav [vulkan|cpu] [realtime|checks]
++#include "transcribe.h"
++#include "wav.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++using Clock = std::chrono::steady_clock;
++
++static void check(bool ok, const char * name) {
++    if (!ok) {
++        throw std::runtime_error(name);
++    }
++}
++
++static void success(transcribe_status st) {
++    check(st == TRANSCRIBE_OK, transcribe_status_string(st));
++}
++
++static long long ms(Clock::time_point start) {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
++}
++
++static void emit(const char * kind, long long elapsed, size_t n, const std::string & text) {
++    std::printf("{\"kind\":\"%s\",\"ms\":%lld,\"audio_ms\":%lld,\"text\":\"", kind, elapsed,
++                static_cast<long long>(n / 16));
++    for (unsigned char c : text) {
++        if (c < 32) {
++            std::printf("\\u%04x", static_cast<unsigned>(c));
++        } else {
++            if (c == '"' || c == '\\') {
++                std::putchar('\\');
++            }
++            std::putchar(c);
++        }
++    }
++    std::puts("\"}");
++    std::fflush(stdout);
++}
++
++static transcribe_stream_text snapshot(transcribe_session * s) {
++    transcribe_stream_text t;
++    transcribe_stream_text_init(&t);
++    success(transcribe_stream_get_text(s, &t));
++    return t;
++}
++
++static void lifecycle(transcribe_session * s, const std::vector<float> & pcm) {
++    check(pcm.size() >= 64000, "checks require 4s of speech");
++    transcribe_run_params p;
++    transcribe_run_params_init(&p);
++    p.language = "zh";
++    success(transcribe_stream_begin(s, &p, nullptr));
++    transcribe_stream_update u;
++    transcribe_stream_update_init(&u);
++    const float bad = NAN;
++    check(transcribe_stream_feed(s, &bad, 1, &u) == TRANSCRIBE_ERR_INVALID_ARG, "NaN accepted");
++    check(transcribe_stream_feed(s, pcm.data(), 0, nullptr) == TRANSCRIBE_ERR_INVALID_ARG, "empty accepted");
++    success(transcribe_stream_feed(s, pcm.data(), 8959, &u));
++    check(u.revision == 0 && u.input_received_ms == 559, "early decode");
++    success(transcribe_stream_feed(s, pcm.data() + 8959, 1, &u));
++    check(u.revision == 1 && u.input_received_ms == 560, "missing first boundary");
++    check(snapshot(s).committed_text_bytes == 0, "AUTO committed a preview");
++    int polls = 0;
++    transcribe_set_abort_callback(s, [](void * ctx) { return ++*static_cast<int *>(ctx) >= 4; }, &polls);
++    check(transcribe_stream_finalize(s, nullptr) == TRANSCRIBE_ERR_ABORTED && transcribe_was_aborted(s),
++          "mid-decode cancel");
++    check(transcribe_stream_get_state(s) == TRANSCRIBE_STREAM_FAILED, "cancel state");
++    transcribe_set_abort_callback(s, nullptr, nullptr);
++    transcribe_stream_reset(s);
++    check(!transcribe_was_aborted(s) && transcribe_stream_revision(s) == 0, "reset");
++    transcribe_stream_params stable;
++    transcribe_stream_params_init(&stable);
++    stable.commit_policy = TRANSCRIBE_STREAM_COMMIT_STABLE_PREFIX;
++    success(transcribe_stream_begin(s, &p, &stable));
++    success(transcribe_stream_feed(s, pcm.data(), 32000, nullptr));
++    for (int i = 0; i < 4; ++i) {
++        success(transcribe_stream_feed(s, pcm.data() + 32000 + i, 1, &u));
++        check(!u.result_changed && snapshot(s).committed_text_bytes == 0, "recommitted stale preview");
++    }
++    polls = 0;
++    transcribe_set_abort_callback(s, [](void * ctx) { return ++*static_cast<int *>(ctx) >= 5; }, &polls);
++    check(transcribe_stream_feed(s, pcm.data() + 32004, 31996, nullptr) == TRANSCRIBE_ERR_ABORTED &&
++              transcribe_was_aborted(s),
++          "cancel while feeding");
++    transcribe_set_abort_callback(s, nullptr, nullptr);
++    success(transcribe_stream_begin(s, &p, nullptr));
++    success(transcribe_stream_feed(s, pcm.data(), 1, nullptr));
++    success(transcribe_stream_finalize(s, &u));
++    check(u.is_final && std::strlen(transcribe_full_text(s)) == 0, "short clip leaked text");
++    success(transcribe_stream_begin(s, nullptr, nullptr));
++    success(transcribe_stream_finalize(s, &u));
++    check(u.is_final && u.input_received_ms == 0, "empty stream");
++    success(transcribe_stream_begin(s, nullptr, nullptr));
++    std::vector<float> too_long(120 * 16000 + 1);
++    check(transcribe_stream_feed(s, too_long.data(), static_cast<int>(too_long.size()), nullptr) ==
++              TRANSCRIBE_ERR_INPUT_TOO_LONG,
++          "stream PCM bound");
++    check(transcribe_stream_get_state(s) == TRANSCRIBE_STREAM_FAILED, "limit state");
++    for (int mode = 0; mode < 3; ++mode) {
++        transcribe_run_params_init(&p);
++        const char * terms[] = { "Hex", "Qwen" };
++        const char * codes[] = { "zh", "en" };
++        if (mode == 0) {
++            p.language     = "zh";
++            p.vocabulary   = terms;
++            p.n_vocabulary = 2;
++            p.prompt       = "Test.";
++        } else if (mode == 1) {
++            p.allowed_languages   = codes;
++            p.n_allowed_languages = 2;
++            p.fallback_language   = "zh";
++        }
++        success(transcribe_stream_begin(s, &p, nullptr));
++        success(transcribe_stream_feed(s, pcm.data(), 64000, nullptr));
++        check(transcribe_stream_revision(s) == 1, "burst must coalesce");
++        success(transcribe_stream_finalize(s, nullptr));
++        const std::string final_text = transcribe_full_text(s);
++        success(transcribe_run(s, pcm.data(), 64000, &p));
++        check(final_text == transcribe_full_text(s), "language/prompt offline parity");
++    }
++    std::fprintf(stderr, "lifecycle, timing, cancellation, bounds, recovery and language checks passed\n");
++}
++
++int main(int argc, char ** argv) try {
++    check(argc >= 3, "expected model and WAV paths");
++    std::vector<float> pcm;
++    std::string        error;
++    if (!transcribe_cli::load_wav_mono_16k(argv[2], pcm, error)) {
++        throw std::runtime_error(error);
++    }
++    const bool                   silence = std::all_of(pcm.begin(), pcm.end(), [](float x) { return x == 0; });
++    transcribe_model_load_params mp;
++    transcribe_model_load_params_init(&mp);
++    mp.backend = argc >= 4 && std::strcmp(argv[3], "cpu") == 0 ? TRANSCRIBE_BACKEND_CPU : TRANSCRIBE_BACKEND_VULKAN;
++    transcribe_session_params sp;
++    transcribe_session_params_init(&sp);
++    sp.n_threads           = 3;
++    transcribe_session * s = nullptr;
++    success(transcribe_open(argv[1], &mp, &sp, &s));
++    std::unique_ptr<transcribe_session, decltype(&transcribe_session_free)> owner(s, transcribe_session_free);
++    std::fprintf(stderr, "effective backend: %s\n", transcribe_model_backend(transcribe_get_model(s)));
++    const bool realtime = argc >= 5 && std::strcmp(argv[4], "realtime") == 0;
++    const bool quiet    = argc >= 5 && std::strcmp(argv[4], "quiet") == 0;
++    if (argc >= 5 && std::strcmp(argv[4], "checks") == 0) {
++        lifecycle(s, pcm);
++        sp.n_ctx                   = 256;
++        transcribe_session * small = nullptr;
++        success(transcribe_session_init(const_cast<transcribe_model *>(transcribe_get_model(s)), &sp, &small));
++        std::unique_ptr<transcribe_session, decltype(&transcribe_session_free)> limited(small, transcribe_session_free);
++        success(transcribe_stream_begin(small, nullptr, nullptr));
++        check(transcribe_stream_feed(small, pcm.data(), 32000, nullptr) == TRANSCRIBE_ERR_INPUT_TOO_LONG,
++              "small session context ceiling");
++        transcribe_stream_reset(small);
++    }
++    transcribe_run_params p;
++    transcribe_run_params_init(&p);
++    p.language = "zh";
++    transcribe_stream_params opts;
++    transcribe_stream_params_init(&opts);
++    opts.commit_policy = TRANSCRIBE_STREAM_COMMIT_ON_FINALIZE;
++    success(transcribe_stream_begin(s, &p, &opts));
++    transcribe_stream_update u;
++    transcribe_stream_update_init(&u);
++    const auto start    = Clock::now();
++    long long  first    = -1;
++    int        revision = 0;
++    size_t     fed      = 0;
++    while (fed < pcm.size()) {
++        const size_t count = std::min<size_t>(320, pcm.size() - fed);
++        if (realtime) {
++            std::this_thread::sleep_until(start + std::chrono::microseconds((fed + count) * 1000000 / 16000));
++        }
++        success(transcribe_stream_feed(s, pcm.data() + fed, static_cast<int>(count), &u));
++        fed += count;
++        check(u.input_received_ms == static_cast<int64_t>(fed / 16) && !u.is_final && !u.audio_committed_ms, "cursor");
++        if (u.result_changed) {
++            const auto t = snapshot(s);
++            check(u.revision > revision && t.committed_text_bytes == 0, "tentative contract");
++            check(std::string(t.tentative_text) == t.full_text && transcribe_n_segments(s) == 1, "snapshot");
++            revision = u.revision;
++            if (t.tentative_text_bytes && first < 0) {
++                first = ms(start);
++            }
++            emit("partial", ms(start), fed, t.tentative_text);
++        }
++    }
++    success(transcribe_stream_finalize(s, &u));
++    const std::string final_text = transcribe_full_text(s);
++    emit("final", ms(start), fed, final_text);
++    const auto t = snapshot(s);
++    check(u.is_final && u.revision > revision && u.audio_committed_ms == static_cast<int64_t>(fed / 16) &&
++              !u.buffered_ms && t.tentative_text_bytes == 0 && final_text == t.committed_text,
++          "final snapshot");
++    const auto offline = Clock::now();
++    success(transcribe_run(s, pcm.data(), static_cast<int>(pcm.size()), &p));
++    emit("offline", ms(offline), fed, transcribe_full_text(s));
++    check(final_text == transcribe_full_text(s), "different final and offline");
++    check((silence || quiet) ? first == -1 : first >= 0 && (!realtime || first < static_cast<long long>(fed / 16)),
++          "preview timing");
++    return 0;
++} catch (const std::exception & e) {
++    std::fprintf(stderr, "FAILED: %s\n", e.what());
++    return 1;
++}

@@ -13,6 +13,107 @@ pub(in crate::rune_ui) fn rows_v2(ui: &Ui) -> bool {
     crate::labs::Feature::NewSettingsWindow.on(&ui.settings)
 }
 
+/// Shared by the two General layouts and their settings search catalog.
+pub(in crate::rune_ui) fn grouped_indicator(ui: &Ui) -> bool {
+    cfg!(all(target_os = "windows", hex_qwen_preview))
+        && ui.platform.caps.os == crate::rune_ui::platform::Os::Windows
+}
+
+pub(super) fn position_row(ui: &Ui, p: Paint, v2: bool, layer: &mut Vec<El>) -> CardRow {
+    const POSITIONS: [IndicatorPosition; 3] = [
+        IndicatorPosition::Top,
+        IndicatorPosition::Bottom,
+        IndicatorPosition::Hidden,
+    ];
+    let grouped = grouped_indicator(ui);
+    let title = if grouped {
+        tr("Live text and indicator position")
+    } else {
+        tr("Recording indicator")
+    };
+    let selected = POSITIONS
+        .iter()
+        .position(|position| *position == ui.settings.indicator_position)
+        .unwrap_or(0);
+    let control = pick_select(
+        ui,
+        p,
+        "indicator",
+        title,
+        vec![tr("Top"), tr("Bottom"), tr("Off")],
+        selected,
+        |ui, index| {
+            let value = POSITIONS[index];
+            if ui.settings.indicator_position != value {
+                ui.update(|settings| settings.indicator_position = value);
+            }
+        },
+        layer,
+    );
+    let subtitle = (v2 && !grouped).then(|| tr("The pill that shows Hex is listening"));
+    icon_row(p, "indicator", &PANEL, title, subtitle, control).into()
+}
+
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(super) fn size_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> CardRow {
+    use crate::app_settings::IndicatorSize;
+    let selected = IndicatorSize::ALL
+        .iter()
+        .position(|size| *size == ui.settings.indicator_size)
+        .unwrap_or(1);
+    pick_row(
+        ui,
+        p,
+        "indicator-size",
+        &TEXT_TOOL,
+        tr("Live text and indicator size"),
+        vec![
+            tr("Small (14 pt)"),
+            tr("Standard (18 pt)"),
+            tr("Large (22 pt)"),
+            tr("Extra large (26 pt)"),
+        ],
+        selected,
+        |ui, index| {
+            let value = IndicatorSize::ALL[index];
+            if ui.settings.indicator_size != value {
+                ui.update(|settings| settings.indicator_size = value);
+            }
+        },
+        layer,
+    )
+}
+
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(super) fn hold_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> CardRow {
+    use crate::app_settings::CAPTION_HOLD_MS;
+    let selected = CAPTION_HOLD_MS
+        .iter()
+        .position(|&ms| ms == ui.settings.caption_hold_ms)
+        .unwrap_or(2);
+    pick_row(
+        ui,
+        p,
+        "caption-hold",
+        &TIMER,
+        tr("Caption hold after release"),
+        vec![
+            tr("Fade immediately"),
+            tr("200 ms"),
+            tr("350 ms"),
+            tr("500 ms"),
+        ],
+        selected,
+        |ui, index| {
+            let ms = CAPTION_HOLD_MS[index];
+            if ui.settings.caption_hold_ms != ms {
+                ui.update(|settings| settings.caption_hold_ms = ms);
+            }
+        },
+        layer,
+    )
+}
+
 /// A row's copy under Labs › New settings window, or as it is today.
 pub(in crate::rune_ui) fn v2_copy(v2: bool, new: &'static str, old: &'static str) -> &'static str {
     if v2 { new } else { old }
@@ -71,6 +172,9 @@ const GROUPS: &[(&str, &[&str])] = &[
         "while-dictating",
         &[
             "indicator",
+            "indicator-size",
+            "caption-hold",
+            "game-pause",
             "sound-set",
             "while-dictating",
             "recording-duck-volume",
@@ -244,7 +348,9 @@ pub(in crate::rune_ui) fn search_copy(
             )),
         ),
         "while-dictating" => (key, Some(tr("Other audio while dictating")), None),
-        "indicator" => (key, None, Some(tr("The pill that shows Hex is listening"))),
+        "indicator" if !grouped_indicator(ui) => {
+            (key, None, Some(tr("The pill that shows Hex is listening")))
+        }
         "launch-at-login" => (key, Some(tr("Open Hex at login")), None),
         "dock-icon" => (
             key,
@@ -385,37 +491,6 @@ pub(super) fn side_row(
         move |ui, index| pick(ui, ORDER[index]),
         layer,
     )
-}
-
-/// Where the recording indicator sits, in a menu.
-pub(super) fn indicator_row(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> CardRow {
-    const POSITIONS: [IndicatorPosition; 3] = [
-        IndicatorPosition::Top,
-        IndicatorPosition::Bottom,
-        IndicatorPosition::Hidden,
-    ];
-    let selected = POSITIONS
-        .iter()
-        .position(|position| *position == ui.settings.indicator_position)
-        .unwrap_or(0);
-    let title = tr("Recording indicator");
-    let control = pick_select(
-        ui,
-        p,
-        "indicator",
-        title,
-        vec![tr("Top"), tr("Bottom"), tr("Off")],
-        selected,
-        |ui, index| {
-            let position = POSITIONS[index];
-            if ui.settings.indicator_position != position {
-                ui.update(|settings| settings.indicator_position = position);
-            }
-        },
-        layer,
-    );
-    let subtitle = tr("The pill that shows Hex is listening");
-    icon_row(p, "indicator", &PANEL, title, Some(subtitle), control).into()
 }
 
 /// Two update channels, and Stable is the normal one: a switch for the

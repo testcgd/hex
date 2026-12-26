@@ -671,6 +671,8 @@ fn status(host: &dyn Host) -> Result<ControlReply, ControlError> {
         memory_footprint_bytes: super::memory_footprint(),
         listener: ListenerReport {
             running: state.listener.running,
+            #[cfg(target_os = "windows")]
+            game_paused: state.listener.running && crate::windows::input::voice_shortcuts_paused(),
             status: match state
                 .listener
                 .notice

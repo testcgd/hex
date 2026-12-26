@@ -253,7 +253,11 @@ pub fn run(
 ) -> Result<()> {
     // Labs › Free memory when idle: a launch stays parked until the first
     // dictation, as after an idle unload.
-    let transcriber = if config.remote_enabled || crate::labs::unload_idle().is_some() {
+    let mut game = super::game_pause::GamePause::new();
+    let transcriber = if config.remote_enabled
+        || crate::labs::unload_idle().is_some()
+        || game.defer_initial_load(selection)
+    {
         None
     } else {
         Some(LocalTranscriber::load(selection)?)
@@ -879,6 +883,10 @@ pub fn run(
                     // The clip keeps its tail and drops anything captured
                     // after it, so the live stream must hear no further; the
                     // engine refuses a stream fed well past the clip.
+                    #[cfg(hex_qwen_preview)]
+                    if capture.would_transcribe(occurred_at) {
+                        crate::rune_ui::live_text::capture_released(occurred_at);
+                    }
                     capture.limit_stream_to(occurred_at, POST_RELEASE_TAIL);
                     phase.enter_finishing(Finishing {
                         flavour: active.flavour,
@@ -1044,6 +1052,9 @@ pub fn run(
         ));
         let idle =
             phase.is_idle() && !service.is_active() && pending == 0 && !timeline.wants_audio();
+        if idle {
+            game.poll(&engine, &local_selection, remote_enabled);
+        }
         // A released microphone delivers nothing: wait for the next shortcut
         // event, which is taken at once, instead of sleeping 5 ms at a time.
         if idle && !input.is_active() {

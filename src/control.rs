@@ -819,6 +819,10 @@ pub fn update_label(status: &crate::desktop::host::DesktopUpdateStatus) -> &'sta
 pub struct ListenerReport {
     pub running: bool,
     pub status: String,
+    /// The listener stays enabled while game mode yields dictation shortcuts.
+    #[cfg(target_os = "windows")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub game_paused: bool,
     /// What a Wayland shortcuts portal granted, in the desktop's own keys,
     /// including keys changed only in its settings (#723); empty elsewhere.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

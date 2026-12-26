@@ -1445,7 +1445,25 @@ pub(super) const KEYS: &[Key] = &[
     key(
         "indicator_position",
         Kind::Choice(&["top", "bottom", "hidden"]),
-        "Where the dictation HUD appears",
+        "Where the dictation HUD appears (including live text on Windows preview builds)",
+    ),
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    key(
+        "indicator_size",
+        Kind::Choice(&["small", "standard", "large", "extra_large"]),
+        "Size of live text and the recording indicator (14, 18, 22 or 26 pt captions)",
+    ),
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    key(
+        "caption_hold_ms",
+        Kind::NumberChoice(&["0", "200", "350", "500"]),
+        "Milliseconds to keep the last live caption after releasing the dictation key",
+    ),
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    key(
+        "game_pause",
+        Kind::Bool,
+        "Let games use dictation shortcuts and unload the idle Qwen model until the game ends",
     ),
     optional(
         "updates.channel",

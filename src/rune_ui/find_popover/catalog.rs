@@ -357,9 +357,48 @@ fn general(ui: &Ui, c: &mut Catalog) {
         c.add(g, "speech-engine", dictation, tr_both("Speech engine"))
             .keywords("gpu cpu vulkan cuda acceleration backend");
     }
-    c.add(g, "indicator", dictation, tr_both("Recording indicator"))
-        .about(tr("Dictation HUD"))
-        .keywords("hud overlay pill waveform position bottom top");
+    if general::grouped_indicator(ui) {
+        c.add(
+            g,
+            "indicator",
+            dictation,
+            tr_both("Live text and indicator position"),
+        )
+        .keywords(concat!(
+            "recording indicator captions subtitles hud overlay pill waveform position bottom top off ",
+            "字幕和录音指示器位置 字幕和錄音指示器位置 字幕位置 指示器位置 顶部 底部 关闭"
+        ));
+        c.add(
+            g,
+            "indicator-size",
+            dictation,
+            tr_both("Live text and indicator size"),
+        )
+        .keywords(concat!(
+            "recording indicator captions subtitles hud overlay font size small standard large ",
+            "字幕和录音指示器大小 字幕和錄音指示器大小 字幕大小 字幕字号 字体大小 字幕字級 指示器大小"
+        ));
+        c.add(
+            g,
+            "caption-hold",
+            dictation,
+            tr_both("Caption hold after release"),
+        )
+        .keywords(concat!(
+            "caption delay subtitles hold fade release duration milliseconds 200 350 500 ",
+            "松键后字幕停留时间 鬆鍵後字幕停留時間 字幕停留 字幕延时 字幕延時 延时 延時 淡出"
+        ));
+        c.add(g, "game-pause", dictation, tr_both("Game backoff mode"))
+            .about(tr("Free idle Qwen GPU memory and pause dictation shortcuts during games, then restore them automatically"))
+            .keywords(concat!(
+                "gaming game backoff pause dictation shortcuts GPU VRAM ",
+                "游戏退币模式 游戏退避模式 遊戲退避模式 游戏 遊戲 退避 显存 顯存"
+            ));
+    } else {
+        c.add(g, "indicator", dictation, tr_both("Recording indicator"))
+            .about(tr("Dictation HUD"))
+            .keywords("hud overlay pill waveform position bottom top");
+    }
     if caps.terminal_paste {
         c.add(
             g,

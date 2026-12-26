@@ -192,6 +192,195 @@ fn top(all: &[Entry], query: &str) -> Option<Link> {
     rank(all, query).first().map(|e| e.link)
 }
 
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+#[test]
+fn windows_caption_controls_are_searchable_in_both_general_layouts() {
+    let _restore = RestoreLanguage;
+    let mut rt = runtime("windows-settings");
+    for v2 in [false, true] {
+        rt.state.settings.labs.new_settings_window = v2;
+        for language in ["en", "zh"] {
+            crate::desktop::i18n::apply(Some(language));
+            let entries = entries(&rt.state);
+            for (query, key) in [
+                ("Live text and indicator position", "indicator"),
+                ("字幕和录音指示器位置", "indicator"),
+                ("字幕位置", "indicator"),
+                ("subtitle position", "indicator"),
+                ("Live text and indicator size", "indicator-size"),
+                ("字幕和录音指示器大小", "indicator-size"),
+                ("字幕字号", "indicator-size"),
+                ("font size", "indicator-size"),
+                ("Caption hold after release", "caption-hold"),
+                ("字幕停留", "caption-hold"),
+                ("延时", "caption-hold"),
+                ("Game backoff mode", "game-pause"),
+                ("游戏", "game-pause"),
+                ("游戏退币模式", "game-pause"),
+                ("退避", "game-pause"),
+            ] {
+                assert_eq!(
+                    top(&entries, query),
+                    Some(Link::Setting(Pane::General, key)),
+                    "{language}: {query}, v2={v2}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+mod windows_overlay {
+    use super::*;
+    use crate::app_settings::{IndicatorPosition, IndicatorSize};
+    use crate::rune_ui::offscreen;
+
+    fn settle(rt: &mut Runtime<Ui>) {
+        for _ in 0..12 {
+            rt.frame(1.0 / 30.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn fixture(v2: bool) -> Runtime<Ui> {
+        let mut rt = runtime("windows-settings");
+        rt.update(move |ui, _| ui.settings.labs.new_settings_window = v2);
+        settle(&mut rt);
+        assert_eq!(crate::rune_ui::general::rows_v2(&rt.state), v2);
+        rt
+    }
+
+    fn reveal_row(rt: &mut Runtime<Ui>, key: &'static str) {
+        rt.update(move |ui, tx| assert!(reveal(ui, tx, Link::Setting(Pane::General, key))));
+        settle(rt);
+    }
+
+    fn open(rt: &mut Runtime<Ui>, key: &'static str) {
+        reveal_row(rt, key);
+        let (x, y) = rt
+            .find(&format!("{key}-control-trigger"))
+            .expect("select trigger");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert_eq!(rt.state.open, Some(Menu::Pick(key)));
+    }
+
+    fn choose(rt: &mut Runtime<Ui>, option: &str) {
+        let (x, y) = rt
+            .find(option)
+            .unwrap_or_else(|| panic!("missing {option}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert!(rt.state.open.is_none(), "select stayed open after {option}");
+    }
+
+    #[test]
+    fn both_layouts_commit_position_and_size_from_the_open_menus() {
+        for v2 in [false, true] {
+            let mut rt = fixture(v2);
+            let writes = rt.state.saved;
+            open(&mut rt, "indicator");
+            choose(&mut rt, "option1");
+            assert_eq!(
+                rt.state.settings.indicator_position,
+                IndicatorPosition::Bottom
+            );
+            open(&mut rt, "indicator-size");
+            choose(&mut rt, "option3");
+            assert_eq!(rt.state.settings.indicator_size, IndicatorSize::ExtraLarge);
+            assert_eq!(
+                rt.state.settings.indicator_position,
+                IndicatorPosition::Bottom
+            );
+            assert_eq!(rt.state.saved, writes + 2);
+        }
+    }
+
+    #[test]
+    fn both_layouts_save_caption_hold_and_toggle_game_backoff() {
+        for v2 in [false, true] {
+            let mut rt = fixture(v2);
+            let writes = rt.state.saved;
+            assert_eq!(rt.state.settings.caption_hold_ms, 350);
+            assert!(rt.state.settings.game_pause);
+            for (option, ms) in [
+                ("option0", 0),
+                ("option3", 500),
+                ("option1", 200),
+                ("option2", 350),
+            ] {
+                open(&mut rt, "caption-hold");
+                choose(&mut rt, option);
+                assert_eq!(rt.state.settings.caption_hold_ms, ms);
+            }
+            reveal_row(&mut rt, "game-pause");
+            for expected in [false, true] {
+                let (x, y) = rt.find("game-pause").expect("game backoff switch");
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                settle(&mut rt);
+                assert_eq!(rt.state.settings.game_pause, expected);
+            }
+            assert_eq!(rt.state.saved, writes + 6);
+        }
+    }
+
+    #[test]
+    #[ignore = "set HEX_LIVE_TEXT_SNAPS to a folder; needs an offscreen GPU adapter"]
+    fn chinese_settings_and_open_size_menus() {
+        use rune::render::{Gpu, write_png};
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("HEX_LIVE_TEXT_SNAPS").expect("set HEX_LIVE_TEXT_SNAPS"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let gpu = Gpu::try_new(Gpu::instance(), None).expect("settings snapshots need a GPU");
+        let _restore = RestoreLanguage;
+        for (v2, layout) in [(false, "classic"), (true, "new")] {
+            let mut rt = fixture(v2);
+            rt.update(|ui, _| {
+                ui.settings.transcription.model =
+                    crate::transcription::models::TranscriptionModelId::Qwen3Asr06B;
+                ui.settings.transcription.language = "zh".into();
+                ui.picker.installed = Some(vec![ui.settings.transcription.model]);
+                ui.settings.indicator_position = IndicatorPosition::Bottom;
+                ui.settings.indicator_size = IndicatorSize::Standard;
+            });
+            crate::desktop::i18n::apply(Some("zh"));
+            assert_eq!(
+                crate::desktop::i18n::tr("Live text and indicator size"),
+                "字幕和录音指示器大小"
+            );
+            rt.invalidate();
+            settle(&mut rt);
+            reveal_row(&mut rt, "indicator");
+            reveal_row(&mut rt, "game-pause");
+            let (w, h) = rt.viewport();
+            let scale = rt.env().scale;
+            let (w, h) = ((w * scale).round() as u32, (h * scale).round() as u32);
+            let target = offscreen::target(&gpu.device, w, h);
+            let mut renderer = offscreen::renderer(&gpu.device);
+            for (menu, state) in [
+                (None, "closed"),
+                (Some("indicator-size"), "size-menu"),
+                (Some("caption-hold"), "hold-menu"),
+            ] {
+                if rt.state.open.is_some() {
+                    send(&mut rt, Key::Escape);
+                }
+                if let Some(key) = menu {
+                    open(&mut rt, key);
+                }
+                let pixels = offscreen::paint(&gpu, &mut renderer, &target, &mut rt);
+                let path = dir.join(format!("settings-zh-{layout}-{state}.png"));
+                write_png(&path, w, h, &pixels).unwrap();
+            }
+        }
+    }
+}
+
 #[cfg(all(target_os = "macos", hex_capture))]
 #[test]
 fn capture_shortcuts_focus_their_own_recorders_without_editing() {

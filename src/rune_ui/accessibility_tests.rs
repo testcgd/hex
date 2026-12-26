@@ -98,6 +98,58 @@ fn name(node: &Value) -> &str {
     node["name"].as_str().unwrap_or_default().trim()
 }
 
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+#[test]
+fn windows_overlay_selects_expose_their_names_and_values_in_both_layouts() {
+    use crate::app_settings::{IndicatorPosition, IndicatorSize};
+    use crate::desktop::i18n::tr;
+
+    let mut rt = runtime("windows-settings");
+    for v2 in [false, true] {
+        for (size, label) in [
+            (IndicatorSize::Small, tr("Small (14 pt)")),
+            (IndicatorSize::Standard, tr("Standard (18 pt)")),
+            (IndicatorSize::Large, tr("Large (22 pt)")),
+            (IndicatorSize::ExtraLarge, tr("Extra large (26 pt)")),
+        ] {
+            rt.update(move |ui, _| {
+                ui.settings.labs.new_settings_window = v2;
+                ui.settings.indicator_position = IndicatorPosition::Bottom;
+                ui.settings.indicator_size = size;
+            });
+            settle(&mut rt);
+            assert_eq!(
+                name(&node(&rt, "indicator-control-trigger")),
+                tr("Live text and indicator position")
+            );
+            assert_eq!(
+                a11y_value(&rt, "indicator-control-trigger").as_deref(),
+                Some(tr("Bottom"))
+            );
+            assert_eq!(
+                name(&node(&rt, "indicator-size-control-trigger")),
+                tr("Live text and indicator size")
+            );
+            assert_eq!(
+                a11y_value(&rt, "indicator-size-control-trigger").as_deref(),
+                Some(label)
+            );
+        }
+        assert_eq!(
+            name(&node(&rt, "caption-hold-control-trigger")),
+            tr("Caption hold after release")
+        );
+        assert_eq!(
+            a11y_value(&rt, "caption-hold-control-trigger").as_deref(),
+            Some(tr("350 ms"))
+        );
+        let game = node(&rt, "game-pause");
+        assert_eq!(game["role"].as_str(), Some("switch"));
+        assert!(name(&game).contains(tr("Game backoff mode")));
+        assert!(states(&game).contains(&"checked"));
+    }
+}
+
 /// Roles a person operates, so assistive technology must say what they do.
 const CONTROLS: &[&str] = &[
     "button",

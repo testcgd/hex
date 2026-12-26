@@ -17,6 +17,8 @@ mod dock;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod dot_scope;
 mod hover_lock;
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(crate) mod preview;
 #[cfg(any(target_os = "macos", test))]
 pub(crate) use hover_lock::pointer_over_hud;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -49,6 +51,7 @@ use crate::app_settings::IndicatorPosition;
 use crate::dictation::indicator::{DictationIndicatorEvent, DotFrame, IndicatorModel};
 use crate::rune_hud::dot_scope::MAX_DOTS;
 use crate::rune_hud::hud_placement::{ISLAND_INSET, ISLAND_PAD, Island, Layout};
+#[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
 use crate::rune_ui::live_text::Spot;
 #[cfg(target_os = "windows")]
 use watch::{FirstFrameCheck, Watch};
@@ -80,19 +83,26 @@ const EARS_RADIUS: f32 = 14.0;
 const LIVE_TEXT_GAP: f32 = 6.0;
 
 /// Where the live text starts, as of the HUD's last show.
+#[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
 static LIVE_TEXT: Mutex<Option<Spot>> = Mutex::new(None);
+
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(crate) use preview::live_text_place;
 
 /// Where the live text plate starts: just past the HUD's plate, on its
 /// screen; with the HUD hidden, where its plate would be.
+#[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
 pub(crate) fn live_text_place() -> Spot {
     let spot = *LIVE_TEXT.lock().unwrap_or_else(|error| error.into_inner());
     spot.unwrap_or(Spot::Edge(ScreenEdge::Top, 40.0))
 }
 
+#[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
 fn set_live_text(spot: Spot) {
     *LIVE_TEXT.lock().unwrap_or_else(|error| error.into_inner()) = Some(spot);
 }
 
+#[cfg(any(test, not(all(target_os = "windows", hex_qwen_preview))))]
 pub(super) fn plate_height() -> f32 {
     if crate::labs::classic_indicator() {
         classic::CAPSULE_HEIGHT
@@ -137,6 +147,11 @@ impl HudSender {
             HudEvent::Started => {
                 crate::rune_ui::live_text::capture_started();
             }
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            HudEvent::Cancelled
+            | HudEvent::Discarded
+            | HudEvent::Reset
+            | HudEvent::Failed { message: None } => crate::rune_ui::live_text::cancel_hold(),
             HudEvent::Failed {
                 message: Some(message),
             } => crate::rune_ui::live_text::show_failure(message),
@@ -581,7 +596,7 @@ impl Hud {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", all(target_os = "windows", hex_qwen_preview))))]
     fn set_position(&mut self, position: IndicatorPosition) {
         self.position = position;
         self.sync_placement();
@@ -610,7 +625,9 @@ impl Hud {
         if position == IndicatorPosition::Hidden {
             #[cfg(target_os = "macos")]
             self.place_live_text_without_hud();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            preview::set_live_text(preview::Group::current(position), 0.0);
+            #[cfg(not(any(target_os = "macos", all(target_os = "windows", hex_qwen_preview))))]
             {
                 let plate_start = TOP_OFFSET + (WINDOW.1 - plate_height()) / 2.0;
                 set_live_text(Spot::Edge(ScreenEdge::Top, plate_start));
@@ -632,7 +649,21 @@ impl Hud {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let (edge, margin) = dock::edge_margin(position);
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            let group = preview::Group::current(position);
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            let (window, height) = (group.window(), group.plate_height());
+            #[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
+            let (window, height) = (WINDOW, plate_height());
+            let (edge, margin) = dock::edge_margin(position, window, height);
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            if self.layout.fit != group.scale {
+                // Both shader pipelines use fit in logical points. Resize
+                // their backing window as well, including its shadow space.
+                self.layout.fit = group.scale;
+                overlay.resize(window);
+                self.clear_placement();
+            }
             // Placing picks the display again (`display`); while shown, the
             // HUD follows the pointer to another display at its own pace
             // (`follow_pointer`), and the dock's surfaces as they move.
@@ -643,8 +674,13 @@ impl Hud {
                 *edge_placed = Some((position, margin));
             }
             // The plate sits in the middle of the window.
-            let past_plate = margin + (WINDOW.1 + plate_height()) / 2.0 + LIVE_TEXT_GAP;
-            set_live_text(Spot::Edge(edge, past_plate));
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            preview::set_live_text(group, margin - group.base_margin());
+            #[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
+            set_live_text(Spot::Edge(
+                edge,
+                margin + (window.1 + height) / 2.0 + LIVE_TEXT_GAP,
+            ));
         }
     }
 

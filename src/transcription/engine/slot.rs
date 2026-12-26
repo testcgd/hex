@@ -34,6 +34,17 @@ impl ModelSlot {
 
     pub(super) fn parked(selection: TranscriptionSelection) -> Self {
         let streams = validate(&selection).is_ok_and(|model| model.streams);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let streams = streams
+            && (selection.model != TranscriptionModelId::Qwen3Asr06B
+                || match std::env::var("HEX_STREAMING").as_deref() {
+                    Ok("0") => false,
+                    Ok("1") => true,
+                    _ => !matches!(
+                        crate::transcription::local_transcriber::device(),
+                        crate::app_settings::TranscriptionDevice::Cpu
+                    ),
+                });
         // Nothing has read an imported model's GGUF yet, so it is not blamed.
         let model_streams = defined_to_stream(selection.model);
         Self::Parked {
@@ -131,7 +142,7 @@ fn defined_to_stream(model: TranscriptionModelId) -> bool {
 }
 
 /// Whether a loaded model can stream on some device: its catalog entry allows
-/// it and its GGUF's family streams (Qwen3-ASR's does not, issue 3121).
+/// it and the loaded GGUF advertises streaming.
 pub(super) fn streams_somewhere(model: &Model, selection: &TranscriptionSelection) -> bool {
     defined_to_stream(selection.model) && model.supports_streaming()
 }
@@ -191,14 +202,6 @@ impl HeldState {
             Self::Parked { selection, .. } => Some(selection.clone()),
             Self::Empty => None,
         }
-    }
-
-    /// Whether a dictation with no live words to show should skip the held
-    /// model's stream. Unified English's stream must end in a closing mark to
-    /// be trusted, most don't, and the whole clip then runs after the stream's
-    /// own finalize, so decoding the clip once is faster (issue 1933).
-    pub(super) fn skips_stream_without_live_text(&self) -> bool {
-        crate::transcription::requires_closing_mark(self.selection().map(|held| held.model))
     }
 
     pub(super) fn backend(&self) -> Option<SpeechBackend> {

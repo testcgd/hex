@@ -3,10 +3,13 @@ pub(crate) mod audio_control;
 pub(crate) mod context;
 pub(crate) mod dictation;
 pub(crate) mod full_screen;
+mod game_mode;
+mod game_pause;
 pub(crate) mod gpu_fallback;
 pub(crate) mod input;
 pub(crate) mod login_item;
 pub(crate) mod paste;
+pub(crate) mod qwen_stream_bench;
 pub(crate) mod raw_input;
 pub(crate) mod rune;
 pub(crate) mod vulkan;
@@ -359,6 +362,14 @@ fn leave_install_working_directory() {
 /// Feeds the clip to a live stream as capture would, holding back the last
 /// 200 ms as the release tail, then measures each path's release latency.
 fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> Result<()> {
+    if selection.model == TranscriptionModelId::Qwen3Asr06B {
+        let report = qwen_stream_bench::replay(wav, speed, selection, |update| {
+            println!("partial\t{}", serde_json::to_string(update)?);
+            Ok(())
+        })?;
+        println!("result\t{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
     let samples = crate::transcription::local_transcriber::read_wav_for_parakeet(wav)?;
     let audio_ms = samples.len() / 16;
     let mut transcriber = LocalTranscriber::load(selection)?;

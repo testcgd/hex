@@ -798,8 +798,14 @@ impl WindowsDesktopHost {
         crate::feedback::set_enabled(current.sound_effects);
         crate::feedback::set_volume(current.sound_effect_volume.clamp(0.0, 1.0));
         crate::feedback::set_sound_set(current.sound_theme);
-        if previous.indicator_position != current.indicator_position {
+        let indicator_changed = previous.indicator_position != current.indicator_position;
+        #[cfg(hex_qwen_preview)]
+        let indicator_changed =
+            indicator_changed || previous.indicator_size != current.indicator_size;
+        if indicator_changed {
             self.indicator.set_position(current.indicator_position);
+            #[cfg(hex_qwen_preview)]
+            crate::rune_ui::live_text::refresh_layout();
         }
         if previous.history_retention != current.history_retention
             && let Some(history) = &self.history

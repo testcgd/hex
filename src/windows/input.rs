@@ -437,6 +437,36 @@ static CALLBACK_STATE: Mutex<Option<CallbackState>> = Mutex::new(None);
 /// way during capture.
 static CAPTURE_INHIBIT: AtomicBool = AtomicBool::new(false);
 
+// Only voice bindings are released to the game. Capture settings, both
+// kinds of screen capture and the meeting controls keep their own state.
+static GAME_PAUSE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn pause_voice_shortcuts() -> bool {
+    let guard = CALLBACK_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if guard.as_ref().is_some_and(|s| {
+        !s.capture.is_idle()
+            || s.trigger_down
+            || s.raw_trigger_down
+            || s.terminal_paste_trigger_down
+            || s.second_trigger_down
+    }) {
+        return false;
+    }
+    // A racing key press must either start normally or pass through.
+    GAME_PAUSE.store(true, Ordering::Release);
+    true
+}
+
+pub(super) fn resume_voice_shortcuts() {
+    GAME_PAUSE.store(false, Ordering::Release);
+}
+
+pub(crate) fn voice_shortcuts_paused() -> bool {
+    GAME_PAUSE.load(Ordering::Acquire)
+}
+
 /// Turns hook processing off (true) or back on (false) for the duration
 /// of a chord capture. Entering a capture also cancels any in-flight
 /// dictation hold, like the macOS capture flow.
@@ -979,6 +1009,7 @@ fn process_button(
                 state.mask_release = false;
                 return Handled::PASS;
             }
+            let pause_voice = voice_shortcuts_paused() && state.capture.is_idle();
             // A click joining a held modifier-only dictation past its chord
             // window is no chord: recording goes on, and Alt's release stays
             // masked so it never opens the menu bar of the app in front.
@@ -995,7 +1026,8 @@ fn process_button(
             // follow: the HUD's GPU device and Rune's pipelines start on a
             // thread now, so the HUD shows sooner (#1229). The HUD's own
             // painter is made on its first frame's device (#4322).
-            if modifier_event
+            if !pause_voice
+                && modifier_event
                 && is_down
                 && !state.capture.is_down()
                 && [
@@ -1083,7 +1115,9 @@ fn process_button(
                 DictationFlavour::TerminalPaste,
                 DictationFlavour::Second,
             ] {
-                if let Some(disposition) = state.second_dictation(vk, is_down, is_up, time, flavour)
+                if !pause_voice
+                    && let Some(disposition) =
+                        state.second_dictation(vk, is_down, is_up, time, flavour)
                 {
                     return Handled::own(disposition);
                 }
@@ -1156,6 +1190,9 @@ fn process_button(
                     state.meeting_down = false;
                 }
             } else if state.trigger_vk == Some(vk) {
+                if pause_voice {
+                    return Handled::PASS;
+                }
                 if is_down {
                     if state.trigger_down {
                         suppressed = !state.share_trigger;
@@ -1229,7 +1266,9 @@ fn process_button(
                     state.mask_release = false;
                     mask = true;
                 }
-                state.modifier_chord(vk, is_down, time);
+                if !pause_voice {
+                    state.modifier_chord(vk, is_down, time);
+                }
             }
         }
     }
@@ -1478,8 +1517,8 @@ mod tests {
             events,
             errors,
             activity: InputActivity::default(),
+            trigger_vk: binding.key.as_deref().map(virtual_key).transpose().unwrap(),
             binding,
-            trigger_vk: Some(u32::from(VK_SPACE)),
             paste_last: None,
             paste_trigger_vk: None,
             raw: None,
@@ -2501,6 +2540,35 @@ mod tests {
         CALLBACK_STATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .take();
+    }
+
+    #[test]
+    fn game_pause_passes_the_middle_button_and_cannot_interrupt_a_hold() {
+        let _state = state_lock();
+        let events = callback_state(
+            WindowsHotkey {
+                control: None,
+                key: Some("mouse3".into()),
+                ..ctrl_space()
+            },
+            false,
+        );
+        let click =
+            |down, at| process_button(4, LeftControl::Other, down, at, |_| false).disposition;
+        assert!(pause_voice_shortcuts());
+        assert_eq!(click(true, 1000), Disposition::Pass);
+        assert_eq!(click(false, 1050), Disposition::Pass);
+        assert!(events.try_recv().is_err());
+        resume_voice_shortcuts();
+        assert_eq!(click(true, 1200), Disposition::Suppress);
+        assert_eq!(events.try_recv().unwrap().action, HotkeyAction::Start);
+        assert!(!pause_voice_shortcuts());
+        assert_eq!(click(false, 1800), Disposition::Suppress);
+        assert_eq!(events.try_recv().unwrap().action, HotkeyAction::Finish);
+        CALLBACK_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .take();
     }
 

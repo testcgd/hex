@@ -91,8 +91,10 @@ fn macos_claim(
 #[cfg(not(target_os = "macos"))]
 pub(super) fn edge_margin(
     position: crate::app_settings::IndicatorPosition,
+    window: (f32, f32),
+    plate_height: f32,
 ) -> (rune::ScreenEdge, f32) {
-    use super::{BOTTOM_OFFSET, TOP_OFFSET, WINDOW, plate_height};
+    use super::{BOTTOM_OFFSET, TOP_OFFSET};
     let (edge, dock_edge, base) = match position {
         crate::app_settings::IndicatorPosition::Bottom => {
             (rune::ScreenEdge::Bottom, Edge::Bottom, BOTTOM_OFFSET)
@@ -105,9 +107,11 @@ pub(super) fn edge_margin(
         display_width,
         dock_edge,
         base,
-        WINDOW,
-        plate_height(),
+        window,
+        plate_height,
     );
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    let natural = with_words(natural, crate::rune_ui::live_text::word_plate_size());
     let shift = overlay_dock::clearance(Surface::Dictation, &natural);
     overlay_dock::claim(
         Surface::Dictation,
@@ -117,6 +121,17 @@ pub(super) fn edge_margin(
         }),
     );
     (edge, base + shift)
+}
+
+/// Extend the dock reservation inward from the same plate edge. The HUD and
+/// the caption still draw relative to their own centers and native windows.
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+fn with_words(mut hud: Claim, words: Option<(f32, f32)>) -> Claim {
+    if let Some((width, height)) = words {
+        hud.size.0 = hud.size.0.max(width);
+        hud.size.1 += super::LIVE_TEXT_GAP + height;
+    }
+    hud
 }
 
 /// A centred window `window` big, `base` from `edge`, drawing a plate
@@ -145,6 +160,41 @@ fn window_claim(
 mod tests {
     use super::*;
     use crate::desktop::overlay_dock::{Display, Dock, GAP};
+
+    #[test]
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    fn caption_reservation_clears_a_corner_that_only_the_words_would_touch() {
+        for edge in [Edge::Top, Edge::Bottom] {
+            let hud = window_claim(
+                Display::Primary,
+                Some(1000.0),
+                edge,
+                12.0,
+                (304.0, 80.0),
+                26.0,
+            );
+            assert_eq!(with_words(hud.clone(), None), hud);
+            let words = with_words(hud.clone(), Some((552.0, 32.0)));
+            assert_eq!(words.margin, hud.margin);
+            assert_eq!(
+                words.size,
+                (552.0, 26.0 + super::super::LIVE_TEXT_GAP + 32.0)
+            );
+
+            // Beside the narrow HUD and inward of its far edge, but inside the caption.
+            let blocker = Claim {
+                inset: 230.0,
+                margin: hud.margin + hud.size.1 + 12.0,
+                size: (26.0, 18.0),
+                ..hud.clone()
+            };
+            let mut dock = Dock::new();
+            dock.claim(Surface::MeetingPill, Some(blocker.clone()));
+            assert_eq!(dock.clearance(Surface::Dictation, &hud), 0.0);
+            let shift = dock.clearance(Surface::Dictation, &words);
+            assert_eq!(hud.margin + shift, blocker.margin + blocker.size.1 + GAP);
+        }
+    }
 
     /// Annotate's capsule under the menu bar pushes a HUD there below it; the
     /// window's margin moves by exactly the plate's shift.

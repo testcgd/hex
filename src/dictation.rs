@@ -860,7 +860,10 @@ impl Recording {
             .map_or(recorded.len(), |limit| limit.min(recorded.len()));
         if let Some(stream) = &mut self.stream {
             let fresh = &recorded[stream.fed().min(available)..available];
-            if fresh.len() >= STREAM_FEED_SAMPLES {
+            let block = stream
+                .preview_feed_samples(crate::labs::faster_live_text())
+                .unwrap_or(STREAM_FEED_SAMPLES);
+            if fresh.len() >= block {
                 stream.feed(fresh);
             }
         } else if let Some(chunks) = &mut self.pause_chunks {
@@ -1286,12 +1289,12 @@ impl DictationCapture {
             recording.prewarm_sent = Some(now);
             engine.prewarm();
         }
-        // A local OCR capture decodes the whole clip with its OCR prompt;
-        // background pause chunks would decode without it.
+        // Local OCR belongs to the whole-clip finish. Qwen can show words
+        // meanwhile because it always decodes the authoritative clip again.
         let local_ocr_prompt =
             crate::labs::local_ocr() && crate::dictation::vocabulary::uses_ocr_prompt();
         if recording.pause_chunks.is_some()
-            || local_ocr_prompt
+            || (local_ocr_prompt && !engine.previews_before_offline_finish())
             || recording.stream.as_ref().is_some_and(|stream| {
                 recording.feed_limit.is_some() || !stream.needs_screen_terms()
             })
@@ -1314,7 +1317,7 @@ impl DictationCapture {
                 "no live stream has opened yet; provisional words show only if one opens later"
             );
         }
-        if recording.stream.is_none() {
+        if recording.stream.is_none() && !local_ocr_prompt {
             recording.pause_chunks = engine.begin_pause_chunks().map(Box::new);
         }
         recording.show_live_text = recording.stream.is_some()
@@ -1389,6 +1392,9 @@ impl DictationCapture {
         let through = recording.pre_press
             + ended_at.duration_since(recording.started_at)
             + tail.min(release_tail::MIN_RELEASE_TAIL);
+        if let Some(stream) = recording.stream.as_mut() {
+            stream.stop_preview_on_release();
+        }
         recording.feed_limit = Some(samples_for(through, PARAKEET_SAMPLE_RATE));
     }
 

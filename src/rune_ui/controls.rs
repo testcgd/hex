@@ -40,6 +40,17 @@ pub(super) const DISPLAY: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
 /// meeting's name over its summary and transcript. Above [`DISPLAY`], and
 /// tracked in a touch as large type wants.
 pub(super) const HEADLINE: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0).tracking(-0.3);
+/// User-selected caption sizes, independent of the settings window's type.
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(super) const fn caption_style(size: crate::app_settings::IndicatorSize) -> TextStyle {
+    use crate::app_settings::IndicatorSize::*;
+    match size {
+        Small => TextStyle::new(14.0, 600.0).lh(20.0),
+        Standard => DISPLAY,
+        Large => HEADLINE,
+        ExtraLarge => TextStyle::new(26.0, 600.0).lh(32.0),
+    }
+}
 pub(super) const SELECT_WIDTH: f32 = 220.0;
 /// A select whose rows carry a description: wide enough for a full choice
 /// name beside the hint under it, which takes whatever is left.

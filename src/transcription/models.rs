@@ -1499,11 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_streaming_parakeet_artifacts_are_marked_streaming() {
-        // transcribe.cpp advertises streaming for Parakeet's chunked-attention
-        // (Unified English) and cache-aware (Nemotron 3.5) variants; Whisper,
-        // Qwen3-ASR, Cohere, and the offline TDT checkpoints transcribe whole
-        // clips.
+    fn only_artifacts_with_native_stream_hooks_are_marked_streaming() {
         let streaming = MODELS
             .iter()
             .filter(|model| model.streams)
@@ -1512,10 +1508,12 @@ mod tests {
                 ModelRuntime::AppleSpeech => panic!("a streaming model has a GGUF artifact"),
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            streaming,
-            ["unified-en-0.6b", "nemotron-3.5-asr-streaming-0.6b"]
-        );
+        let mut expected = vec!["unified-en-0.6b"];
+        if cfg!(hex_qwen_preview) {
+            expected.push("qwen3-asr-0.6b");
+        }
+        expected.push("nemotron-3.5-asr-streaming-0.6b");
+        assert_eq!(streaming, expected);
     }
 
     #[test]

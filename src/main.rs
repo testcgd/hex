@@ -766,6 +766,16 @@ fn main() -> Result<()> {
     let dll_search = windows::restrict_dll_search();
     // Then, before anything prints, join the terminal that ran `hex`.
     windows::attach_parent_console();
+    // A local preview executable must not open the installed profile when
+    // double-clicked outside its isolated launcher.
+    #[cfg(hex_qwen_preview)]
+    if std::env::var_os("HEX_APPLICATION_SUPPORT_DIR")
+        .is_none_or(|dir| !std::path::Path::new(&dir).is_absolute())
+    {
+        color_eyre::eyre::bail!(
+            "Launch the Qwen preview with an isolated HEX_APPLICATION_SUPPORT_DIR"
+        );
+    }
     if let Err(error) = dll_search {
         eprintln!("hex: SetDefaultDllDirectories failed: {error}");
     }

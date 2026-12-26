@@ -169,6 +169,8 @@ fn every_choice_key_matches_its_enum_serde_names() {
                 serde_names(&crate::app_settings::CustomProtocol::ALL)
             }
             "indicator_position" => serde_names(&IndicatorPosition::ALL),
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            "indicator_size" => serde_names(&crate::app_settings::IndicatorSize::ALL),
             "updates.channel" => serde_names(&UpdateChannel::ALL),
             #[cfg(hex_capture)]
             "capture.transcriber" => serde_names(&crate::app_settings::CaptureTranscriber::ALL),
@@ -202,6 +204,8 @@ fn every_number_choice_key_matches_its_backing_constant() {
             "screenshots.history_days" => SCREENSHOT_HISTORY_DAYS.to_vec(),
             "labs.unload_idle_minutes" => UNLOAD_IDLE_MINUTES.to_vec(),
             "labs.keep_microphone_open_seconds" => KEEP_MICROPHONE_OPEN_SECONDS.to_vec(),
+            #[cfg(all(target_os = "windows", hex_qwen_preview))]
+            "caption_hold_ms" => crate::app_settings::CAPTION_HOLD_MS.to_vec(),
             "meetings.calendar.lead_minutes" => CALENDAR_LEAD_MINUTES.map(u32::from).to_vec(),
             other => panic!(
                 "Kind::NumberChoice key `{other}` is missing from every_number_choice_key_matches_its_backing_constant"

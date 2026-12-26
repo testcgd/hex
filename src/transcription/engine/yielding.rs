@@ -118,6 +118,7 @@ impl YieldingStream {
 impl Drop for YieldingStream {
     fn drop(&mut self) {
         if !self.finished {
+            self.cancel.cancel();
             let _ = self.commands.send(Command::Cancel { stream: self.id });
         }
     }

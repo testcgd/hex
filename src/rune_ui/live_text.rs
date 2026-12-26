@@ -9,7 +9,8 @@
 //!
 //! The overlay is prewarmed: macOS keeps it drawn while hidden and refreshes
 //! it before a reveal, so it never reappears with the last dictation's
-//! words for a frame.
+//! words for a frame. On Windows preview builds the caption shares the
+//! HUD's position and size preferences. Hiding the pair keeps notices visible.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -22,7 +23,14 @@ use rune::{
 };
 
 use super::controls::Paint;
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+use crate::app_settings::{self, IndicatorPosition, IndicatorSize};
 use crate::transcription::engine::Partial;
+
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+mod hold;
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(crate) use hold::{cancel_hold, capture_released};
 
 /// The overlay's size: room for about a dozen words on one line.
 pub(crate) const SIZE: (f32, f32) = (560.0, 44.0);
@@ -40,8 +48,7 @@ const FAILURE_MAX_LINES: usize = 6;
 const FAILURE_MAX_HEIGHT: f32 = 168.0;
 /// The room around the plate's content vertically, as the plate hugs it.
 const PLATE_PAD_Y: f32 = 8.0;
-/// The overlay's room around the plate, across its height. Live words keep
-/// the original 44 pt window with a 32 pt plate centered inside it.
+/// The transparent margin stays constant as the content height changes.
 const PAD: f32 = (SIZE.1 - PLATE_H) / 2.0;
 /// The horizontal inset between the overlay edge and the plate.
 const ROOT_PAD_X: f32 = 4.0;
@@ -50,10 +57,16 @@ const PLATE_PAD_X: f32 = 14.0;
 /// The width available to wrapped failure text inside the plate.
 const FAILURE_TEXT_W: f32 = SIZE.0 - 2.0 * ROOT_PAD_X - 2.0 * PLATE_PAD_X;
 
+const WINDOWS_CAPTIONS: bool = cfg!(all(target_os = "windows", hex_qwen_preview));
+
 #[derive(Default)]
 pub(crate) struct Plate {
     stable: String,
     tentative: String,
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    size: IndicatorSize,
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    release: hold::Release,
     /// Why the last dictation failed, shown instead of the live words while
     /// it lasts.
     failure: Option<String>,
@@ -65,7 +78,56 @@ pub(crate) struct Plate {
 }
 
 impl Plate {
+    fn caption_style(&self, _p: &Paint) -> rune::TextStyle {
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        return super::controls::caption_style(self.size);
+        #[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
+        _p.k.ty.ui
+    }
+
+    fn caption_height(&self) -> f32 {
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        return super::controls::caption_style(self.size).line_px() + PLATE_PAD_Y;
+        #[cfg(not(all(target_os = "windows", hex_qwen_preview)))]
+        PLATE_H
+    }
+
+    fn window_height(&self) -> f32 {
+        self.caption_height() + 2.0 * PAD
+    }
+
+    /// Only the overlay queue decides whether to present words. Keeping the
+    /// latest partial while hidden lets the user show it again mid-sentence.
+    fn sync_words(&mut self, handle: &OverlayHandle<Self>, place: Place, reposition: bool) {
+        if self.should_hide() || self.failure.is_some() {
+            return;
+        }
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        {
+            self.size = app_settings::indicator_size();
+            if app_settings::indicator_position() == IndicatorPosition::Hidden {
+                self.release.dismiss();
+                if self.shown {
+                    handle.hide();
+                    self.mark_shown(false);
+                }
+                return;
+            }
+        }
+        if !self.shown || reposition {
+            place().apply(handle, self.window_height());
+        }
+        if !self.shown {
+            handle.show();
+            self.mark_shown(true);
+        }
+    }
+
     fn set_words(&mut self, stable: String, tentative: String) {
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        if self.release.ended() {
+            return;
+        }
         self.stable = stable;
         self.tentative = tentative;
         self.live = true;
@@ -78,11 +140,21 @@ impl Plate {
     }
 
     fn show_failure(&mut self, message: String) {
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        self.release.dismiss();
         self.failure = Some(message);
     }
 
     fn take_failure(&mut self) -> bool {
-        self.failure.take().is_some()
+        let dismissed = self.failure.take().is_some();
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        if dismissed && !self.live {
+            // A notice can outlive a hidden capture. Never flash that
+            // capture's last words in the notice window during its fade.
+            self.stable.clear();
+            self.tentative.clear();
+        }
+        dismissed
     }
 
     fn mark_shown(&mut self, shown: bool) {
@@ -91,6 +163,10 @@ impl Plate {
 
     /// Nothing live or failed remains to justify the plate.
     fn should_hide(&self) -> bool {
+        #[cfg(all(target_os = "windows", hex_qwen_preview))]
+        if self.release.holding() {
+            return false;
+        }
         !self.live && self.failure.is_none()
     }
 }
@@ -198,12 +274,13 @@ impl Spot {
         // again and measures from the same edge of its work area (above the
         // Windows taskbar), so the plate is placed the same way and never
         // lands under the HUD (#797).
+        let placement = self.placement(height);
         #[cfg(not(target_os = "macos"))]
-        if let Self::Edge(edge, margin) = self {
-            overlay.place(edge, margin - PAD);
+        if let OverlayPlacement::Edge { edge, margin, .. } = placement {
+            overlay.place(edge, margin);
             return;
         }
-        overlay.set_placement(Some(self.placement(height)));
+        overlay.set_placement(Some(placement));
     }
 }
 
@@ -214,6 +291,19 @@ static LIVE: std::sync::OnceLock<rune::OverlayHandle<Plate>> = std::sync::OnceLo
 /// update. It lets that update be skipped while nothing was ever shown,
 /// without deciding visibility outside the overlay's queue.
 static WORDS: AtomicBool = AtomicBool::new(false);
+
+/// Reserve the widest live line in the overlay dock before the first word.
+/// This keeps the group still as the words grow or the model revises them.
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(crate) fn word_plate_size() -> Option<(f32, f32)> {
+    if app_settings::indicator_position() == IndicatorPosition::Hidden
+        || !(crate::labs::live_text() || WORDS.load(Ordering::Acquire))
+    {
+        return None;
+    }
+    let style = super::controls::caption_style(app_settings::indicator_size());
+    Some((SIZE.0 - 2.0 * ROOT_PAD_X, style.line_px() + PLATE_PAD_Y))
+}
 
 /// Where the plate goes, kept for a failure notice that appears after
 /// installation.
@@ -246,6 +336,24 @@ pub(crate) fn refollow_pointer() {
 /// appears, so it may read the screen.
 pub(crate) type Place = fn() -> Spot;
 
+/// Follow changes to the indicator's settings or dock while a partial is
+/// already visible, even between two recognition updates.
+#[cfg(all(target_os = "windows", hex_qwen_preview))]
+pub(crate) fn refresh_layout() {
+    let (Some(overlay), Some(place)) = (LIVE.get(), PLACE.get().copied()) else {
+        return;
+    };
+    let handle = overlay.clone();
+    overlay.update(move |plate, tx| {
+        if let Some(message) = &plate.failure {
+            place().apply(&handle, failure_layout(message).window_height);
+        } else if !plate.should_hide() {
+            tx.instant();
+            plate.sync_words(&handle, place, true);
+        }
+    });
+}
+
 /// Adds the plate to the app. It shows while a dictation publishes its text
 /// (Labs › Live text) or while a failure notice explains a failed dictation,
 /// applied at once. It's always prewarmed, since Labs › Live text may be
@@ -253,7 +361,7 @@ pub(crate) type Place = fn() -> Spot;
 /// the last dictation's words (#1075).
 pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
     let spec = OverlaySpec::new("Hex live text", SIZE, view)
-        // Live words stay 560 x 44; failure plates grow to fit wrapped text.
+        // Fit the selected caption line or a wrapped failure notice.
         .fit_content_height()
         .max_size((SIZE.0, FAILURE_MAX_HEIGHT))
         // Placed for real each time it appears.
@@ -272,6 +380,8 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
         // never passes for a game to capture tools (#1308).
         .frame_latency(1)
         .release_gpu_when_hidden();
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    let spec = spec.poll(hold::poll);
     let overlay = app.overlay(spec, Plate::default());
     let _ = LIVE.set(overlay.clone());
     let _ = PLACE.set(place);
@@ -305,13 +415,7 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
         overlay.update(move |plate, tx| {
             plate.set_words(stable, tentative);
             tx.instant();
-            if plate.failure.is_none() && !plate.shown {
-                // Placed and shown after the new words, so it appears
-                // where it belongs with them already drawn.
-                place().apply(&handle, SIZE.1);
-                handle.show();
-                plate.mark_shown(true);
-            }
+            plate.sync_words(&handle, place, false);
         });
     });
 }
@@ -358,6 +462,8 @@ fn show_for(message: &str, visible: Duration, height: f32) {
 /// Hides a failure notice at once when a new capture starts; live words
 /// already on the plate stay.
 pub(crate) fn capture_started() {
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    hold::begin_capture();
     dismiss_notice();
 }
 
@@ -371,6 +477,10 @@ fn dismiss_notice() {
     if !cleared {
         return;
     }
+    clear_notice_plate();
+}
+
+fn clear_notice_plate() {
     let Some(overlay) = LIVE.get() else {
         return;
     };
@@ -382,10 +492,8 @@ fn dismiss_notice() {
         }
         if plate.take_failure() {
             tx.instant();
-            if plate.shown
-                && let Some(place) = PLACE.get().copied()
-            {
-                place().apply(&handle, SIZE.1);
+            if let Some(place) = PLACE.get().copied() {
+                plate.sync_words(&handle, place, true);
             }
         }
         if plate.should_hide() && plate.shown {
@@ -430,31 +538,9 @@ fn run_timer(receiver: Receiver<Instant>) {
 
 fn hide_expired(deadline: Instant) {
     let expired = { notice().expire(deadline, Instant::now()) };
-    if !expired {
-        return;
+    if expired {
+        clear_notice_plate();
     }
-    let Some(overlay) = LIVE.get() else {
-        return;
-    };
-    let handle = overlay.clone();
-    overlay.update(move |plate, tx| {
-        // A failure that arrived after this deadline keeps its notice.
-        if notice().message.is_some() {
-            return;
-        }
-        if plate.take_failure() {
-            tx.instant();
-            if plate.shown
-                && let Some(place) = PLACE.get().copied()
-            {
-                place().apply(&handle, SIZE.1);
-            }
-        }
-        if plate.should_hide() && plate.shown {
-            handle.fade_out(FADE);
-            plate.mark_shown(false);
-        }
-    });
 }
 
 /// How long the plate fades out once a dictation stops publishing.
@@ -486,15 +572,15 @@ fn is_rtl_letter(c: char) -> bool {
     )
 }
 
-fn plate(p: &Paint, line: El) -> El {
+fn plate(p: &Paint, line: El, height: f32) -> El {
     let c = &p.k.c;
     row()
         .key("plate")
-        .h(PLATE_H)
+        .h(height)
         .max_w(SIZE.0 - 2.0 * ROOT_PAD_X)
         .px(PLATE_PAD_X)
         .center_y()
-        .radius(PLATE_H / 2.0)
+        .radius(height / 2.0)
         .fill(c.bg_base)
         .border(p.hair, c.border_base)
         .child(line)
@@ -540,13 +626,15 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
         return root;
     }
     // The newest words stay in view: the start gives way with "…".
+    let style = plate_state.caption_style(&p);
     let stable = text(plate_state.stable.trim().to_owned())
         .key("stable")
         .truncate_head()
-        .font(p.k.ty.ui)
+        .font(style)
         .color(p.text());
     let rtl = is_right_to_left(&plate_state.stable, &plate_state.tentative);
     let tentative = (!plate_state.tentative.trim().is_empty()).then(|| {
+        let has_stable = !plate_state.stable.trim().is_empty();
         let words = text(if rtl {
             // A leading space would sit on the right-to-left line's far
             // (right) side; the gap goes between the words instead.
@@ -555,12 +643,20 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
             plate_state.tentative.clone()
         })
         .key("tentative")
-        .truncate()
-        .font(p.k.ty.ui)
-        .color(p.faint());
-        let spaced = rtl
-            && !plate_state.stable.trim().is_empty()
-            && plate_state.tentative.starts_with(char::is_whitespace);
+        .font(style)
+        .color(if WINDOWS_CAPTIONS && !has_stable {
+            p.text()
+        } else {
+            p.faint()
+        });
+        // Qwen previews replace the entire hypothesis. Keep the newest words
+        // visible as they change; a tentative suffix still follows its stable prefix.
+        let words = if has_stable {
+            words.truncate()
+        } else {
+            words.truncate_head()
+        };
+        let spaced = rtl && has_stable && plate_state.tentative.starts_with(char::is_whitespace);
         if spaced { words.mr(RTL_SPACE) } else { words }
     });
     let line = row().key("line").min_w(0.0).shrink();
@@ -571,8 +667,11 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
     } else {
         line.child(stable).children(tentative)
     };
-    root.child(plate(&p, line))
+    root.child(plate(&p, line, plate_state.caption_height()))
 }
+
+#[cfg(all(test, target_os = "windows", hex_qwen_preview))]
+mod preview_tests;
 
 #[cfg(test)]
 mod tests {
@@ -645,10 +744,13 @@ mod tests {
         )
     }
 
-    fn runtime_plate(plate: Plate, dark: bool) -> Runtime<Plate> {
-        let size = plate.failure.as_deref().map_or(SIZE, |message| {
-            (SIZE.0, failure_layout(message).window_height)
-        });
+    pub(super) fn runtime_plate(plate: Plate, dark: bool) -> Runtime<Plate> {
+        let size = plate
+            .failure
+            .as_deref()
+            .map_or((SIZE.0, plate.window_height()), |message| {
+                (SIZE.0, failure_layout(message).window_height)
+            });
         let mut rt = crate::rune_ui::offscreen::runtime(
             plate,
             view,
@@ -696,6 +798,88 @@ mod tests {
             let [_, _, _, line] = rect(&rt, "stable").unwrap();
             assert!(line < PLATE_H, "one line: {line}");
             assert_eq!(rect(&rt, "tentative").is_some(), !tentative.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    fn captions_follow_the_hud_at_both_edges_for_every_size() {
+        use crate::rune_hud::preview::Group;
+        for (size, line) in IndicatorSize::ALL.into_iter().zip([20., 24., 28., 32.]) {
+            for (position, edge, margin) in [
+                (IndicatorPosition::Top, ScreenEdge::Top, 12.0),
+                (IndicatorPosition::Bottom, ScreenEdge::Bottom, 24.0),
+            ] {
+                for classic in [true, false] {
+                    let group = Group::new(position, size.hud_scale(), classic);
+                    let shift = 19.0;
+                    let far = margin + shift + (group.window().1 + group.plate_height()) / 2.0;
+                    let plate = Plate {
+                        size,
+                        ..Default::default()
+                    };
+                    let placement = group.words_spot(shift).placement(plate.window_height());
+                    let OverlayPlacement::Edge {
+                        edge: actual,
+                        margin,
+                        align,
+                        ..
+                    } = placement
+                    else {
+                        panic!("caption must track the HUD's work-area edge");
+                    };
+                    assert_eq!(actual, edge);
+                    assert_eq!(align, rune::Align::Center);
+                    assert!((margin + PAD - far - 6.0).abs() < 0.01);
+                }
+            }
+            for dark in [true, false] {
+                let rt = runtime_plate(
+                    Plate {
+                        tentative:
+                            "这是一段实时听写的预览文字，确认长句在各档字号下都能看见最新内容。"
+                                .into(),
+                        size,
+                        ..Default::default()
+                    },
+                    dark,
+                );
+                let [x, y, w, h] = rect(&rt, "tentative").unwrap();
+                let [px, py, pw, ph] = rect(&rt, "plate").unwrap();
+                assert!((px + pw * 0.5 - SIZE.0 * 0.5).abs() < 1.0);
+                assert!((py - PAD).abs() < 0.5);
+                assert!(x >= px && x + w <= px + pw + 0.5);
+                assert!(y >= py && y + h <= py + ph + 0.5);
+                assert!((h - line).abs() < 1.0, "caption line height: {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_tentative_chinese_line_shows_the_latest_revision() {
+        let prefix = "今天我们一起检查实时听写的效果，".repeat(10);
+        let mut rt = runtime("", "", false);
+        for ending in ["先去火车站", "先去汽车站"] {
+            rt.update(|plate, tx| {
+                plate.set_words(String::new(), format!("{prefix}{ending}"));
+                tx.instant();
+            });
+            rt.frame(0.0);
+            let tree = &rt.core().tree;
+            let slot = tree
+                .find_slot(|n| n.key.as_deref() == Some("tentative"))
+                .unwrap();
+            let node = tree.node(slot);
+            let cut = node.elided.expect("the line overflows the plate");
+            assert_eq!(cut.head, 0, "the ellipsis comes before the visible words");
+            assert!(cut.tail > 0);
+            let visible = node
+                .text()
+                .unwrap()
+                .content
+                .get(cut.tail..)
+                .expect("cut at a UTF-8 boundary");
+            assert!(visible.ends_with(ending), "latest words missing: {visible}");
         }
     }
 
@@ -900,6 +1084,12 @@ mod tests {
             ("short", SHORT, ""),
             ("long", LONG, ""),
             ("tentative", SHORT, " is to finish"),
+            ("chinese", "", "开会前，先把今天的资料整理一下。"),
+            (
+                "mixed",
+                "",
+                "请放大实时听写的字号，然后检查 Windows 上的 GPU 占用和识别延迟。",
+            ),
             ("rtl", HEBREW, " והיום"),
         ] {
             for dark in [false, true] {

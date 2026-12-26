@@ -40,7 +40,7 @@ mod shortcuts;
 mod extra_shortcuts;
 
 pub(super) use self::page::{pane, shows_keep_audio};
-pub(super) use self::page_v2::{rows_v2, search_copy, search_group, v2_copy};
+pub(super) use self::page_v2::{grouped_indicator, rows_v2, search_copy, search_group, v2_copy};
 pub(super) use self::select::{quiet_select, quiet_select_sized, quiet_select_width};
 pub(super) use self::shortcuts::shortcut_rows;
 
@@ -857,34 +857,27 @@ fn dictation(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<CardRow> {
     if ui.platform.caps.os != super::platform::Os::Macos {
         rows.push(speech_engine_row(ui, p, layer));
     }
-    if v2 {
-        rows.push(page_v2::indicator_row(ui, p, layer));
-        return rows;
+    rows.push(page_v2::position_row(ui, p, v2, layer));
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    if grouped_indicator(ui) {
+        rows.push(page_v2::size_row(ui, p, layer));
+        rows.push(page_v2::hold_row(ui, p, layer));
+        rows.push(
+            icon_toggle_row(
+                p,
+                "game-pause",
+                &POWER,
+                tr("Game backoff mode"),
+                tr("Free idle Qwen GPU memory and pause dictation shortcuts during games, then restore them automatically"),
+                ui.settings.game_pause,
+                |ui: &mut Ui| {
+                    let enabled = !ui.settings.game_pause;
+                    ui.update(|settings| settings.game_pause = enabled);
+                },
+            )
+            .into(),
+        );
     }
-    rows.push(pick_row(
-        ui,
-        p,
-        "indicator",
-        &PANEL,
-        tr("Recording indicator"),
-        vec![tr("Top"), tr("Bottom"), tr("Off")],
-        match settings.indicator_position {
-            IndicatorPosition::Top => 0,
-            IndicatorPosition::Bottom => 1,
-            IndicatorPosition::Hidden => 2,
-        },
-        |ui, index| {
-            let position = [
-                IndicatorPosition::Top,
-                IndicatorPosition::Bottom,
-                IndicatorPosition::Hidden,
-            ][index];
-            if ui.settings.indicator_position != position {
-                ui.update(|settings| settings.indicator_position = position);
-            }
-        },
-        layer,
-    ));
     rows
 }
 

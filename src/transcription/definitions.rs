@@ -494,7 +494,7 @@ pub const MODELS: &[ModelDefinition] = &[
         name: text("Qwen3-ASR 0.6B"),
         realtime: "~16x",
         word_error_rate: Some(7.64),
-        streams: false,
+        streams: cfg!(hex_qwen_preview),
         runtime: gguf(&QWEN_ARTIFACT),
         languages: languages(QWEN_LANGUAGES),
         accepts_language_hint: true,
