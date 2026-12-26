@@ -5,6 +5,9 @@ param(
     [string]$Wav,
     [string]$Exe,
     [string]$Root,
+    [switch]$NoGamePause,
+    [string]$GameExecutables,
+    [switch]$StandardArgmax,
     [string]$Cache = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'hex\models')
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +45,17 @@ Get-ChildItem Env: | Where-Object Name -Match '^HEX_' | ForEach-Object {
 $env:HEX_APPLICATION_SUPPORT_DIR = $Support
 $env:HEX_DISABLE_UPDATES = '1'
 $env:HEX_NO_AUDIO = '1'
+if (!$StandardArgmax) {
+    $env:GGML_VK_QWEN_WIDE_ARGMAX = '1'
+} else {
+    $env:GGML_VK_QWEN_WIDE_ARGMAX = '0'
+}
+if ($Mode -eq 'App' -and !$NoGamePause) {
+    $env:HEX_QWEN_GAME_PAUSE = '1'
+    if ($PSBoundParameters.ContainsKey('GameExecutables')) {
+        $env:HEX_QWEN_GAME_EXES = if ($GameExecutables) { $GameExecutables } else { ';' }
+    }
+}
 $paths = @($Support,$ModelDir,$env:LOCALAPPDATA,$env:APPDATA,$env:TEMP,$env:HF_HUB_CACHE)
 New-Item -ItemType Directory -Path $paths -Force | Out-Null
 foreach ($name in 'Qwen3-ASR-0.6B-Q8_0.gguf','silero-vad-v6.2-F32.gguf') {

@@ -3,6 +3,8 @@ pub(crate) mod audio_control;
 pub(crate) mod context;
 pub(crate) mod dictation;
 pub(crate) mod full_screen;
+mod game_mode;
+mod game_pause;
 pub(crate) mod gpu_fallback;
 pub(crate) mod input;
 pub(crate) mod login_item;

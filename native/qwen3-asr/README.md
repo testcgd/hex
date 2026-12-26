@@ -167,6 +167,35 @@ dictation does not run that comparison. For an interactive developer session
 use `powershell.exe @run -Mode App` with other Hex instances closed. Enable
 dictation, Live text and Faster live text in this separate profile.
 
+## Windows game detection in the interactive preview
+
+The independent `-Mode App` launcher opts in with `HEX_QWEN_GAME_PAUSE=1`.
+Normal Hex launches leave the monitor off. Use `-NoGamePause` to keep the
+model loaded and hotkeys active during a game. The listener only manages a
+local Qwen3-ASR 0.6B selection.
+
+- Windows 10 1903 and newer can report the
+  [effective Game Mode](https://learn.microsoft.com/en-us/windows/win32/api/powersetting/nf-powersetting-powerregisterforeffectivepowermodenotifications)
+  through a V2 power callback. Hex waits for two seconds of continuous
+  evidence. The callback performs a single atomic state transition.
+- An exact, case-insensitive process-name check covers
+  `b1-Win64-Shipping.exe` by default. Set
+  `-GameExecutables 'GameA.exe;GameB.exe'` to replace that list or
+  `-GameExecutables ';'` to use the power signal alone. Hex scans at most
+  every two seconds, skips scans during a confirmed Windows signal and
+  does not open game processes, read windows or write system settings.
+- During an idle turn Hex releases the model and passes voice shortcuts
+  through. It will not interrupt an in-flight dictation. The listener
+  remains running and status JSON reports `listener.game_paused` while
+  paused. A named process holds the pause across focus changes. After
+  eight seconds without a positive signal Hex restores shortcuts and warms
+  a previously loaded model unless idle unloading is configured. Manually
+  stopping the listener cancels automatic recovery.
+
+The OS callback, Tool Help process match and model release have separate
+tests. A successful process simulation alone cannot guarantee a specific
+game will activate the Windows power signal on any given PC.
+
 ## Validation of the R2 implementation
 
 On Windows with an RTX 4060 Ti, Vulkan, Q8_0 and forced Chinese, eight
