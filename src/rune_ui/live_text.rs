@@ -9,7 +9,8 @@
 //!
 //! The overlay is prewarmed: macOS keeps it drawn while hidden and refreshes
 //! it before a reveal, so it never reappears with the last dictation's
-//! words for a frame.
+//! words for a frame. The Windows preview build gives live words their own
+//! bottom caption position. Errors and confirmation prompts follow the HUD.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -49,6 +50,16 @@ const ROOT_PAD_X: f32 = 4.0;
 const PLATE_PAD_X: f32 = 14.0;
 /// The width available to wrapped failure text inside the plate.
 const FAILURE_TEXT_W: f32 = SIZE.0 - 2.0 * ROOT_PAD_X - 2.0 * PLATE_PAD_X;
+
+const WINDOWS_CAPTIONS: bool = cfg!(all(target_os = "windows", hex_qwen_preview));
+
+fn caption_style(p: &Paint) -> rune::TextStyle {
+    if WINDOWS_CAPTIONS {
+        super::controls::DISPLAY
+    } else {
+        p.k.ty.ui
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Plate {
@@ -174,6 +185,21 @@ fn failure_visible(lines: usize) -> Duration {
 }
 
 impl Spot {
+    /// Keep words above the taskbar and above a bottom recording indicator.
+    /// A top or hidden indicator leaves the entire lower edge available.
+    fn for_words(self) -> Self {
+        if !WINDOWS_CAPTIONS {
+            return self;
+        }
+        match self {
+            Self::Edge(ScreenEdge::Bottom, margin) => {
+                Self::Edge(ScreenEdge::Bottom, margin.max(40.0))
+            }
+            Self::Edge(..) => Self::Edge(ScreenEdge::Bottom, 40.0),
+            Self::Global { .. } => self,
+        }
+    }
+
     /// The overlay's placement for a plate of `height` to start at this spot.
     fn placement(self, height: f32) -> OverlayPlacement {
         match self {
@@ -198,12 +224,13 @@ impl Spot {
         // again and measures from the same edge of its work area (above the
         // Windows taskbar), so the plate is placed the same way and never
         // lands under the HUD (#797).
+        let placement = self.placement(height);
         #[cfg(not(target_os = "macos"))]
-        if let Self::Edge(edge, margin) = self {
-            overlay.place(edge, margin - PAD);
+        if let OverlayPlacement::Edge { edge, margin, .. } = placement {
+            overlay.place(edge, margin);
             return;
         }
-        overlay.set_placement(Some(self.placement(height)));
+        overlay.set_placement(Some(placement));
     }
 }
 
@@ -308,7 +335,7 @@ pub(crate) fn install<S: 'static>(app: &mut rune::App<S>, place: Place) {
             if plate.failure.is_none() && !plate.shown {
                 // Placed and shown after the new words, so it appears
                 // where it belongs with them already drawn.
-                place().apply(&handle, SIZE.1);
+                place().for_words().apply(&handle, SIZE.1);
                 handle.show();
                 plate.mark_shown(true);
             }
@@ -385,7 +412,7 @@ fn dismiss_notice() {
             if plate.shown
                 && let Some(place) = PLACE.get().copied()
             {
-                place().apply(&handle, SIZE.1);
+                place().for_words().apply(&handle, SIZE.1);
             }
         }
         if plate.should_hide() && plate.shown {
@@ -447,7 +474,7 @@ fn hide_expired(deadline: Instant) {
             if plate.shown
                 && let Some(place) = PLACE.get().copied()
             {
-                place().apply(&handle, SIZE.1);
+                place().for_words().apply(&handle, SIZE.1);
             }
         }
         if plate.should_hide() && plate.shown {
@@ -543,10 +570,11 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
     let stable = text(plate_state.stable.trim().to_owned())
         .key("stable")
         .truncate_head()
-        .font(p.k.ty.ui)
+        .font(caption_style(&p))
         .color(p.text());
     let rtl = is_right_to_left(&plate_state.stable, &plate_state.tentative);
     let tentative = (!plate_state.tentative.trim().is_empty()).then(|| {
+        let has_stable = !plate_state.stable.trim().is_empty();
         let words = text(if rtl {
             // A leading space would sit on the right-to-left line's far
             // (right) side; the gap goes between the words instead.
@@ -555,11 +583,14 @@ fn view(plate_state: &Plate, cx: &mut Cx<Plate>) -> El {
             plate_state.tentative.clone()
         })
         .key("tentative")
-        .font(p.k.ty.ui)
-        .color(p.faint());
+        .font(caption_style(&p))
+        .color(if WINDOWS_CAPTIONS && !has_stable {
+            p.text()
+        } else {
+            p.faint()
+        });
         // Qwen previews replace the entire hypothesis. Keep the newest words
         // visible as they change; a tentative suffix still follows its stable prefix.
-        let has_stable = !plate_state.stable.trim().is_empty();
         let words = if has_stable {
             words.truncate()
         } else {
@@ -701,6 +732,37 @@ mod tests {
             let [_, _, _, line] = rect(&rt, "stable").unwrap();
             assert!(line < PLATE_H, "one line: {line}");
             assert_eq!(rect(&rt, "tentative").is_some(), !tentative.is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "windows", hex_qwen_preview))]
+    fn windows_captions_are_large_and_clear_the_indicator_and_taskbar() {
+        for margin in [39.0, 40.0, 71.0] {
+            let top = Spot::Edge(ScreenEdge::Top, margin);
+            assert_eq!(
+                top.for_words().placement(SIZE.1),
+                OverlayPlacement::Edge {
+                    edge: ScreenEdge::Bottom,
+                    margin: 40.0 - PAD,
+                    align: rune::Align::Center,
+                    inset: 0.0,
+                }
+            );
+        }
+        let bottom = Spot::Edge(ScreenEdge::Bottom, 83.0);
+        assert_eq!(bottom.for_words(), bottom);
+        assert_eq!(
+            Spot::Edge(ScreenEdge::Bottom, 12.0).for_words(),
+            Spot::Edge(ScreenEdge::Bottom, 40.0)
+        );
+        for dark in [true, false] {
+            let rt = runtime("", "这是一段实时听写的预览文字", dark);
+            let [x, y, w, h] = rect(&rt, "tentative").unwrap();
+            let [px, py, pw, ph] = rect(&rt, "plate").unwrap();
+            assert!(x >= px && x + w <= px + pw + 0.5);
+            assert!(y >= py && y + h <= py + ph + 0.5);
+            assert!((h - 24.0).abs() < 1.0, "caption line height: {h}");
         }
     }
 
@@ -933,6 +995,12 @@ mod tests {
             ("short", SHORT, ""),
             ("long", LONG, ""),
             ("tentative", SHORT, " is to finish"),
+            ("chinese", "", "开会前，先把今天的资料整理一下。"),
+            (
+                "mixed",
+                "",
+                "请放大实时听写的字号，然后检查 Windows 上的 GPU 占用和识别延迟。",
+            ),
             ("rtl", HEBREW, " והיום"),
         ] {
             for dark in [false, true] {
