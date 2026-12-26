@@ -1,5 +1,5 @@
 diff --git a/cmake/transcribe-install.cmake b/cmake/transcribe-install.cmake
-index 855bda1..e5acae5 100644
+index 855bda14ac5316bc5766acbac9f1bb5ace084b6e..e5acae5e1ada1adab668f74fee45c08b4b089cec 100644
 --- a/cmake/transcribe-install.cmake
 +++ b/cmake/transcribe-install.cmake
 @@ -267,6 +267,7 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/transcribe-link.json"
@@ -10,8 +10,20 @@ index 855bda1..e5acae5 100644
    \"metal_embed\": ${_metal_embed},
    \"include_dir\": \"${CMAKE_INSTALL_INCLUDEDIR}\",
    \"lib_dir\": \"${CMAKE_INSTALL_LIBDIR}\",
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ce74e26add0104fd32f6deaafe2b36f44c02f083..ec3c4935c7eaf63ff8876cd54c62251866acf011 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -69,6 +69,7 @@ add_library(transcribe
+     arch/canary/encoder.cpp
+     arch/canary/decoder.cpp
+     arch/qwen3_asr/model.cpp
++    arch/qwen3_asr/stream.cpp
+     arch/qwen3_asr/capabilities.cpp
+     arch/qwen3_asr/weights.cpp
+     arch/qwen3_asr/encoder.cpp
 diff --git a/src/arch/qwen3_asr/model.cpp b/src/arch/qwen3_asr/model.cpp
-index 401c2f3..d1b72f8 100644
+index 401c2f34a2c301233baf1a959224a74980f30b2f..ad13738cfbc264cb6f49bd37e64fd799d7603b74 100644
 --- a/src/arch/qwen3_asr/model.cpp
 +++ b/src/arch/qwen3_asr/model.cpp
 @@ -183,7 +183,12 @@ transcribe_status load_header(Loader &                             loader,
@@ -28,6 +40,15 @@ index 401c2f3..d1b72f8 100644
      return TRANSCRIBE_OK;
  }
 
+@@ -544,7 +549,7 @@ transcribe_status encode_language_prefix(const transcribe::Tokenizer & tok,
+     return TRANSCRIBE_OK;
+ }
+
+-namespace {  // reopen anon for the rest of the file's helpers.
++namespace {
+
+ // run_params::allowed_languages on auto. The model writes
+ // "language {Name}<asr_text>" first; the prompt is seeded with the token
 @@ -710,6 +715,9 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
          }
          transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
@@ -38,7 +59,7 @@ index 401c2f3..d1b72f8 100644
              ggml_backend_tensor_set(sb.mel_in, mel + static_cast<size_t>(c0) * in_chunk, 0, ggml_nbytes(sb.mel_in));
              if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, sb.graph);
                  gs != GGML_STATUS_SUCCESS) {
-@@ -734,10 +742,13 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
+@@ -734,10 +742,15 @@ transcribe_status run_subsample(QwenAsrSession *     cc,
      return TRANSCRIBE_OK;
  }
 
@@ -46,6 +67,8 @@ index 401c2f3..d1b72f8 100644
 -                      const float *                 pcm,
 -                      int                           n_samples,
 -                      const transcribe_run_params * params) {
++}  // namespace
++
 +// One independent full-attention decode. Only a preview may seed text from
 +// the previous hypothesis. No audio embeddings or KV positions survive.
 +transcribe_status decode_audio(transcribe_session *          session,
@@ -56,7 +79,7 @@ index 401c2f3..d1b72f8 100644
      if (session == nullptr || pcm == nullptr || n_samples <= 0) {
          return TRANSCRIBE_ERR_INVALID_ARG;
      }
-@@ -748,8 +759,7 @@ transcribe_status run(transcribe_session *          session,
+@@ -748,8 +761,7 @@ transcribe_status run(transcribe_session *          session,
          return TRANSCRIBE_ERR_INVALID_ARG;
      }
 
@@ -66,7 +89,7 @@ index 401c2f3..d1b72f8 100644
      if (cc->poll_abort()) {
          return TRANSCRIBE_ERR_ABORTED;
      }
-@@ -775,6 +785,25 @@ transcribe_status run(transcribe_session *          session,
+@@ -775,6 +787,25 @@ transcribe_status run(transcribe_session *          session,
          lang_prefix_ptr = &choice.common;
      }
 
@@ -92,7 +115,7 @@ index 401c2f3..d1b72f8 100644
      transcribe::debug::init();
 
      // Mel front-end.
-@@ -793,6 +822,9 @@ transcribe_status run(transcribe_session *          session,
+@@ -793,6 +824,9 @@ transcribe_status run(transcribe_session *          session,
          return mst;
      }
      cc->t_mel_us = ggml_time_us() - t_mel_start;
@@ -102,7 +125,7 @@ index 401c2f3..d1b72f8 100644
 
      // Dump the post-frontend mel in the reference's contract shape
      // [n_mels, T_mel]. The batched graph input is a reshaped view of
-@@ -884,6 +916,9 @@ transcribe_status run(transcribe_session *          session,
+@@ -884,6 +918,9 @@ transcribe_status run(transcribe_session *          session,
      }
 
      // Build encoder graph.
@@ -112,7 +135,7 @@ index 401c2f3..d1b72f8 100644
      EncoderBuild eb = build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, timing, cc->encoder_use_flash);
      if (eb.graph == nullptr || eb.out == nullptr) {
          return TRANSCRIBE_ERR_GGUF;
-@@ -914,6 +949,9 @@ transcribe_status run(transcribe_session *          session,
+@@ -914,6 +951,9 @@ transcribe_status run(transcribe_session *          session,
          return TRANSCRIBE_ERR_BACKEND;
      }
      cc->t_encode_us = ggml_time_us() - t_enc_start + t_subsample_us;
@@ -122,7 +145,7 @@ index 401c2f3..d1b72f8 100644
 
      // Dump encoder intermediates.
      auto try_dump = [](const char * name, ggml_tensor * t, const char * stage) {
-@@ -959,6 +997,15 @@ transcribe_status run(transcribe_session *          session,
+@@ -959,6 +999,15 @@ transcribe_status run(transcribe_session *          session,
          return st;
      }
      build_prompt_tokens(cm->hparams, cm->chat_tokens, T_enc, system_ids, lang_prefix_ptr, prompt_ids, audio_positions);
@@ -138,7 +161,7 @@ index 401c2f3..d1b72f8 100644
      const int T_prompt   = static_cast<int>(prompt_ids.size());
      const int prefix_len = audio_positions.empty() ? 0 : static_cast<int>(audio_positions.front());
      const int suffix_len = T_prompt - prefix_len - T_enc;
-@@ -976,8 +1023,14 @@ transcribe_status run(transcribe_session *          session,
+@@ -976,8 +1025,14 @@ transcribe_status run(transcribe_session *          session,
          return TRANSCRIBE_ERR_INPUT_TOO_LONG;
      }
 
@@ -154,7 +177,7 @@ index 401c2f3..d1b72f8 100644
 
      // KV cache init (grow-to-fit, clamped to the context ceiling). Size to
      // hold prompt + decode budget, rounded up to a power of two (the step
-@@ -1067,7 +1120,10 @@ transcribe_status run(transcribe_session *          session,
+@@ -1067,7 +1122,10 @@ transcribe_status run(transcribe_session *          session,
      }
 
      const int64_t t_prefill_compute_start = ggml_time_us();
@@ -166,7 +189,7 @@ index 401c2f3..d1b72f8 100644
      if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, pb.graph); gs != GGML_STATUS_SUCCESS) {
          log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr run: prefill graph compute failed (%d)", static_cast<int>(gs));
          return TRANSCRIBE_ERR_BACKEND;
-@@ -1184,6 +1240,9 @@ transcribe_status run(transcribe_session *          session,
+@@ -1184,6 +1242,9 @@ transcribe_status run(transcribe_session *          session,
      const int64_t t_step_loop_start = ggml_time_us();
      bool          repeating         = false;
      while (next_tok != eos_id && static_cast<int32_t>(generated_ids.size()) < max_new && cur_past + 1 <= max_n_kv) {
@@ -176,7 +199,7 @@ index 401c2f3..d1b72f8 100644
          const int64_t t_set0 = ggml_time_us();
 
          ggml_backend_tensor_set(sb.input_id_in, &next_tok, 0, sizeof(int32_t));
-@@ -1246,6 +1305,12 @@ transcribe_status run(transcribe_session *          session,
+@@ -1246,6 +1307,12 @@ transcribe_status run(transcribe_session *          session,
          transcribe::trim_repetition_at_budget_stop(generated_ids, "qwen3_asr run");
      }
 
@@ -189,7 +212,7 @@ index 401c2f3..d1b72f8 100644
      // Map granular counters to the debug-print shape. With graph reuse all
      // per-step overhead collapses to tensor_set; build/alloc/ctx_reset are
      // amortized in t_step_build_once_us.
-@@ -1258,6 +1323,30 @@ transcribe_status run(transcribe_session *          session,
+@@ -1258,6 +1325,30 @@ transcribe_status run(transcribe_session *          session,
          generated_ids.pop_back();
      }
 
@@ -220,7 +243,7 @@ index 401c2f3..d1b72f8 100644
      // Decode generated ids to text (Tokenizer::decode handles the "gpt2"
      // byte-level inversion natively).
      std::string raw_text = cm->tok.decode(generated_ids.data(), static_cast<int>(generated_ids.size()));
-@@ -1292,6 +1381,13 @@ transcribe_status run(transcribe_session *          session,
+@@ -1292,6 +1383,13 @@ transcribe_status run(transcribe_session *          session,
          transcript_text = raw_text.substr(sep + std::strlen("<asr_text>"));
      }
 
@@ -234,7 +257,7 @@ index 401c2f3..d1b72f8 100644
      // Write full_text + a single segment (no timestamps; TIMESTAMPS_NONE).
      cc->t_decode_us = ggml_time_us() - t_dec_start;
 
-@@ -1335,6 +1431,7 @@ transcribe_status run(transcribe_session *          session,
+@@ -1335,6 +1433,7 @@ transcribe_status run(transcribe_session *          session,
      cc->full_text   = transcript_text;
      cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
      cc->has_result  = true;
@@ -242,16 +265,72 @@ index 401c2f3..d1b72f8 100644
      transcribe_session::SegmentEntry seg{};
      seg.text  = transcript_text;
      seg.t0_ms = 0;
-@@ -1346,6 +1443,103 @@ transcribe_status run(transcribe_session *          session,
+@@ -1346,6 +1445,15 @@ transcribe_status run(transcribe_session *          session,
      return cc->truncation_status();
  }
 
++namespace {
++
 +transcribe_status run(transcribe_session *          session,
 +                      const float *                 pcm,
 +                      int                           n_samples,
 +                      const transcribe_run_params * params) {
 +    return decode_audio(session, pcm, n_samples, params, nullptr);
 +}
++
+ // ===========================================================================
+ // Offline batched decode (transcribe_run_batch)
+ // ===========================================================================
+@@ -2015,10 +2123,10 @@ extern const Arch arch = {
+     /* .run              = */ run,
+     /* .run_batch        = */ run_batch,
+     /* .stream_validate  = */ nullptr,
+-    /* .stream_begin     = */ nullptr,
+-    /* .stream_feed      = */ nullptr,
+-    /* .stream_finalize  = */ nullptr,
+-    /* .stream_reset     = */ nullptr,
++    /* .stream_begin     = */ stream_begin,
++    /* .stream_feed      = */ stream_feed,
++    /* .stream_finalize  = */ stream_finalize,
++    /* .stream_reset     = */ stream_reset,
+     /* .accepts_ext_kind = */ nullptr,
+ };
+
+diff --git a/src/arch/qwen3_asr/qwen3_asr.h b/src/arch/qwen3_asr/qwen3_asr.h
+index 73b5634ba22c8b6340cade53e95f8946e5fa6a0e..8e51d58be24e74174d2eef9f8a00a787520a3c3d 100644
+--- a/src/arch/qwen3_asr/qwen3_asr.h
++++ b/src/arch/qwen3_asr/qwen3_asr.h
+@@ -9,6 +9,7 @@
+ #include "causal_lm/causal_lm.h"
+ #include "ggml-backend.h"
+ #include "ggml.h"
++#include "stream.h"
+ #include "transcribe-backend.h"
+ #include "transcribe-load-common.h"
+ #include "transcribe-mel.h"
+@@ -96,6 +97,7 @@ struct QwenAsrModel final : public transcribe_model {
+ };
+
+ struct QwenAsrSession final : public transcribe_session {
++    PreviewState                   preview;
+     transcribe::causal_lm::KvCache kv_cache;
+
+     // Batched KV cache for offline transcribe_run_batch (n_batch slabs).
+diff --git a/src/arch/qwen3_asr/stream.cpp b/src/arch/qwen3_asr/stream.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b83f69f0975f8368fc820bff3b91b884d76280f
+--- /dev/null
++++ b/src/arch/qwen3_asr/stream.cpp
+@@ -0,0 +1,101 @@
++// Streaming adapter for the standard, full-attention Qwen3-ASR 0.6B.
++// Only the engine owns the model/session. One stream retains PCM and text,
++// while every preview and final calls the shared private decoder directly.
++#include "stream.h"
++
++#include "ggml.h"
++#include "qwen3_asr.h"
++
++namespace transcribe::qwen3_asr {
 +
 +void stream_reset(transcribe_session * session) {
 +    static_cast<QwenAsrSession *>(session)->preview = {};
@@ -273,7 +352,7 @@ index 401c2f3..d1b72f8 100644
 +    return TRANSCRIBE_OK;
 +}
 +
-+void report_progress(QwenAsrSession * cc, transcribe_stream_update * update, bool final) {
++static void report_progress(QwenAsrSession * cc, transcribe_stream_update * update, bool final) {
 +    cc->stream_audio_input_us     = static_cast<int64_t>(cc->preview.pcm.size()) * 1000000 / 16000;
 +    cc->stream_audio_committed_us = final ? cc->stream_audio_input_us : 0;
 +    if (update) {
@@ -343,50 +422,13 @@ index 401c2f3..d1b72f8 100644
 +    return TRANSCRIBE_OK;
 +}
 +
- // ===========================================================================
- // Offline batched decode (transcribe_run_batch)
- // ===========================================================================
-@@ -2015,10 +2209,10 @@ extern const Arch arch = {
-     /* .run              = */ run,
-     /* .run_batch        = */ run_batch,
-     /* .stream_validate  = */ nullptr,
--    /* .stream_begin     = */ nullptr,
--    /* .stream_feed      = */ nullptr,
--    /* .stream_finalize  = */ nullptr,
--    /* .stream_reset     = */ nullptr,
-+    /* .stream_begin     = */ stream_begin,
-+    /* .stream_feed      = */ stream_feed,
-+    /* .stream_finalize  = */ stream_finalize,
-+    /* .stream_reset     = */ stream_reset,
-     /* .accepts_ext_kind = */ nullptr,
- };
-
-diff --git a/src/arch/qwen3_asr/qwen3_asr.h b/src/arch/qwen3_asr/qwen3_asr.h
-index 73b5634..8e51d58 100644
---- a/src/arch/qwen3_asr/qwen3_asr.h
-+++ b/src/arch/qwen3_asr/qwen3_asr.h
-@@ -9,6 +9,7 @@
- #include "causal_lm/causal_lm.h"
- #include "ggml-backend.h"
- #include "ggml.h"
-+#include "stream.h"
- #include "transcribe-backend.h"
- #include "transcribe-load-common.h"
- #include "transcribe-mel.h"
-@@ -96,6 +97,7 @@ struct QwenAsrModel final : public transcribe_model {
- };
-
- struct QwenAsrSession final : public transcribe_session {
-+    PreviewState                   preview;
-     transcribe::causal_lm::KvCache kv_cache;
-
-     // Batched KV cache for offline transcribe_run_batch (n_batch slabs).
++}  // namespace transcribe::qwen3_asr
 diff --git a/src/arch/qwen3_asr/stream.h b/src/arch/qwen3_asr/stream.h
 new file mode 100644
-index 0000000..83efee9
+index 0000000000000000000000000000000000000000..cf8c6b63af8b20f6a6280a605fe06e0f9327a222
 --- /dev/null
 +++ b/src/arch/qwen3_asr/stream.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,161 @@
 +// Session-local replay state for the full-attention Qwen3-ASR encoder.
 +#pragma once
 +
@@ -529,9 +571,27 @@ index 0000000..83efee9
 +    return ids;
 +}
 +
++// Internal entry shared by offline and streaming. Passing nullptr as the
++// last argument always performs an authoritative decode from the audio.
++transcribe_status decode_audio(transcribe_session *          session,
++                               const float *                 pcm,
++                               int                           n_samples,
++                               const transcribe_run_params * params,
++                               PreviewState *                preview);
++
++void              stream_reset(transcribe_session * session);
++transcribe_status stream_begin(transcribe_session *             session,
++                               const transcribe_run_params *    params,
++                               const transcribe_stream_params * stream_params);
++transcribe_status stream_feed(transcribe_session *       session,
++                              const float *              pcm,
++                              int                        n_samples,
++                              transcribe_stream_update * update);
++transcribe_status stream_finalize(transcribe_session * session, transcribe_stream_update * update);
++
 +}  // namespace transcribe::qwen3_asr
 diff --git a/src/transcribe-asr.cpp b/src/transcribe-asr.cpp
-index 764130a..5bb3cdf 100644
+index 764130a4bb06054313e8e147cd982514c159b035..5bb3cdffe55fe06aa5d3bd5f008bea1ba271d02e 100644
 --- a/src/transcribe-asr.cpp
 +++ b/src/transcribe-asr.cpp
 @@ -447,6 +447,10 @@ static StreamStablePrefixImpl stream_stable_prefix_impl_for_arch(const transcrib
@@ -546,7 +606,7 @@ index 764130a..5bb3cdf 100644
          // token-id agreement; the family applies stable_prefix_agreement_n.
          { "moonshine_streaming", StreamStablePrefixImpl::FamilyTokenAgreement },
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 7d467ab..039584b 100644
+index 7d467abbe703ff41531b3763f343502f8c01b594..039584bb78b3508857e7d64c989272a0c33f6eae 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
 @@ -506,7 +506,13 @@ add_test(NAME transcribe_run_dispatch_unit
@@ -566,7 +626,7 @@ index 7d467ab..039584b 100644
      target_include_directories(transcribe_${_t}_unit PRIVATE ${CMAKE_SOURCE_DIR}/src)
 diff --git a/tests/qwen3_preview_unit.cpp b/tests/qwen3_preview_unit.cpp
 new file mode 100644
-index 0000000..080c6ca
+index 0000000000000000000000000000000000000000..080c6caa960809abcd34b2dddb20fa1a485a3eb1
 --- /dev/null
 +++ b/tests/qwen3_preview_unit.cpp
 @@ -0,0 +1,226 @@
@@ -798,7 +858,7 @@ index 0000000..080c6ca
 +}
 diff --git a/tests/qwen3_stream_replay.cpp b/tests/qwen3_stream_replay.cpp
 new file mode 100644
-index 0000000..ab70f9b
+index 0000000000000000000000000000000000000000..ab70f9b7e4d2aa7394aeb16ca97a9f500f926556
 --- /dev/null
 +++ b/tests/qwen3_stream_replay.cpp
 @@ -0,0 +1,214 @@

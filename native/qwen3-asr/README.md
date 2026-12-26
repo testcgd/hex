@@ -6,6 +6,18 @@ Apply `streaming.patch` in that project. The Rust bindings stay at 0.6.0. A
 normal build against the unmodified engine still treats Qwen as offline.
 The model, user settings and recordings are excluded from this repository.
 
+## Use the recognizer without Hex
+
+The patch keeps stream begin, feed, finish and reset in
+`src/arch/qwen3_asr/stream.cpp`. The stream adapter and the ordinary run
+hook share the internal model decoder. The adapter never calls the public
+run API while an active stream owns the session.
+
+For another application, stop after the native install step below and
+build the [standalone Windows C library](sdk/README.md). It includes a
+Python example and a replay test. The application owns audio capture,
+threading, the choice of model file, and how each caption replaces the last.
+
 ## How the preview works
 
 - Only the standard 0.6B variant, with a 16 kHz frontend and a compatible
