@@ -41,6 +41,24 @@ threading, the choice of model file, and how each caption replaces the last.
   and OCR context for an independent final decode. The live text plate
   keeps the latest words visible when a tentative line overflows.
 
+## Preview cost and final accuracy
+
+The Windows listener stops new tentative work at key release. It keeps the
+original recording tail for the final pass. The full-attention encoder and
+decoder context are rebuilt for new audio. Only completed convolution blocks
+whose normalized, padded input still matches exactly can be reused between
+preview passes. A change in the normalization peak can invalidate the prefix.
+After the initial two seconds, preview scheduling budgets roughly 11 ms of
+inference for each 40 ms of incoming audio, capped at a 1.2 s interval.
+The budget is a scheduling target and does not cap GPU utilization.
+
+The launcher opts into a Vulkan reduction for the 151936 float logits of
+one greedy Qwen3-ASR 0.6B decoder step. This requires an RTX 4060 Ti with
+32-lane subgroups, at least 512 invocations per workgroup and 4 KiB shared
+memory. Other shapes, models and devices keep their usual path. Use
+`-StandardArgmax` for the stock reduction. Native programs must set
+`GGML_VK_QWEN_WIDE_ARGMAX=1` before creating the Vulkan device to opt in.
+
 ## Build on Windows x64
 
 Start in the Hex repository root in a Visual Studio x64 developer PowerShell.
@@ -101,7 +119,23 @@ if ($LASTEXITCODE) { throw 'Hex build failed' }
 
 Keep a distinct install prefix for each revision of the patch. The Rust sys
 crate embeds the static library and may keep a cached copy when the library
-changes in place. The initial 560 ms probe also guards against an old library.
+changes in place. Use a fresh CMake build tree after changing native headers,
+especially where Ninja cannot parse localized MSVC include diagnostics.
+The initial 560 ms probe also guards against an old library.
+
+Run the optional GPU equivalence check in the same developer shell on the
+target card. Inspect device selection first if you have multiple adapters.
+
+```powershell
+$env:GGML_VK_QWEN_WIDE_ARGMAX = '1'
+cl /nologo /EHsc /std:c++17 /utf-8 /MT /O2 "/I$env:TRANSCRIBE_DIR\include" `
+  native/qwen3-asr/test-vulkan-argmax.cpp "/Fo$build\check.obj" "/Fe$build\check.exe" `
+  /link "/LIBPATH:$env:TRANSCRIBE_DIR\lib" ggml.lib ggml-cpu.lib ggml-vulkan.lib `
+  ggml-base.lib advapi32.lib vulkan-1.lib
+if ($LASTEXITCODE) { throw 'Vulkan comparison build failed' }
+& "$build\check.exe"
+if ($LASTEXITCODE) { throw 'Vulkan comparison failed' }
+```
 
 ## File-only smoke test
 

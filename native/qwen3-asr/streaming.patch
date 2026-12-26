@@ -10,6 +10,134 @@ index 855bda14ac5316bc5766acbac9f1bb5ace084b6e..e5acae5e1ada1adab668f74fee45c08b
    \"metal_embed\": ${_metal_embed},
    \"include_dir\": \"${CMAKE_INSTALL_INCLUDEDIR}\",
    \"lib_dir\": \"${CMAKE_INSTALL_LIBDIR}\",
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index a1e52363a3a593fbde17a12379a10174e166346a..662a274cbe84ebfd2cf933bc49bd7a30c6c1f457 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -986,6 +986,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_cumsum_multipass1_f32;
+     vk_pipeline pipeline_cumsum_multipass2_f32;
+     vk_pipeline pipeline_argmax_f32;
++    vk_pipeline pipeline_qwen_argmax_f32;
+     vk_pipeline pipeline_count_equal_i32;
+     vk_pipeline pipeline_dsv4_hc_comb_f32;
+     vk_pipeline pipeline_dsv4_hc_pre_f32;
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 07f5d6240625dbf04157534015e7950f5ccbe429..d0438f43e5963221fb581926f47a5b478a8c4104 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -4027,6 +4027,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+
+     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
++    // Experimental, opt-in. Keep the selection constant across lazy shader compilation.
++    static const bool qwen_wide_argmax = [] {
++        const char *value = getenv("GGML_VK_QWEN_WIDE_ARGMAX");
++        return value != nullptr && strcmp(value, "1") == 0;
++    }();
++    if (qwen_wide_argmax && device->vendor_id == VK_VENDOR_ID_NVIDIA && device->subgroup_size == 32 &&
++        strstr(device->properties.deviceName.data(), "RTX 4060 Ti") != nullptr &&
++        device->properties.limits.maxComputeWorkGroupInvocations >= 512 &&
++        device->properties.limits.maxComputeWorkGroupSize[0] >= 512 &&
++        device->properties.limits.maxComputeSharedMemorySize >= 4096) {
++        ggml_vk_create_pipeline(device, device->pipeline_qwen_argmax_f32, "qwen_argmax_f32", qwen_argmax_f32_len,
++                                qwen_argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
++    }
+
+     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+@@ -10178,6 +10191,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         return nullptr;
+     case GGML_OP_ARGMAX:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
++            if (ctx->device->pipeline_qwen_argmax_f32 && src0->ne[0] == 151936 && ggml_nrows(src0) == 1 &&
++                strcmp(ggml_get_name(dst), "qwen3_asr.0_6b.step.argmax") == 0) {
++                return ctx->device->pipeline_qwen_argmax_f32;
++            }
+             return ctx->device->pipeline_argmax_f32;
+         }
+         return nullptr;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b0db50b595c9ec235e3248c60bb23a515d10b5c
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/argmax_qwen_f32.comp
+@@ -0,0 +1,63 @@
++#version 450
++
++#include "generic_head.glsl"
++
++// Exactly one row, 151936 float32 logits, on a device whose original argmax
++// uses 32 lanes. More invocations scan the row without changing its tie tree.
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++layout(binding = 0) readonly buffer Input { float logits[]; };
++layout(binding = 1) writeonly buffer Output { int token[]; };
++
++const uint workers = 512;
++const uint lanes = 32;
++shared float values[workers];
++shared uint indices[workers];
++
++void main() {
++    const uint id = gl_LocalInvocationID.x;
++    float best = uintBitsToFloat(0xff800000u); // -infinity; ignore unordered candidates
++    uint best_index = id;
++    for (uint i = id; i < p.KX; i += workers) {
++        const float candidate = logits[i];
++        if (candidate > best) {
++            best = candidate;
++            best_index = i;
++        }
++    }
++    values[id] = best;
++    indices[id] = best_index;
++    barrier();
++
++    // Reassemble each ORIGINAL lane. Strict scanning keeps the earliest
++    // index on equal values. A NaN in its first element poisons that lane in
++    // the old shader; a NaN anywhere else never wins an ordered comparison.
++    if (id < lanes) {
++        best = logits[id];
++        best_index = id;
++        for (uint shard = id; shard < workers; shard += lanes) {
++            const float candidate = values[shard];
++            const uint index = indices[shard];
++            if (candidate > best || (candidate == best && index < best_index)) {
++                best = candidate;
++                best_index = index;
++            }
++        }
++        values[id] = best;
++        indices[id] = best_index;
++    }
++    barrier();
++
++    // Identical left/right operands, ordered strict comparison, and order of
++    // lane pairing as argmax.comp on a 32-lane device. Equal maxima in
++    // different lanes do not necessarily select the smaller token id.
++    for (uint stride = lanes / 2; stride > 0; stride /= 2) {
++        if (id < stride && values[id] < values[id + stride]) {
++            values[id] = values[id + stride];
++            indices[id] = indices[id + stride];
++        }
++        barrier();
++    }
++    if (id == 0) {
++        token[0] = int(indices[0]);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 759d08a37dadaac5fbea5765aa0bc349d2aaf330..2cec4ee22e6c82a0aa69db30c18a483edca17640 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1101,6 +1101,7 @@ void process_shaders() {
+     string_to_spv("topk_radix_select_f32_subgroup", "topk_radix_select.comp", {{"A_TYPE", "float"}, {"USE_SUBGROUPS", "1"}});
+
+     string_to_spv("argmax_f32", "argmax.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "int"}}));
++    string_to_spv("qwen_argmax_f32", "argmax_qwen_f32.comp", {});
+     string_to_spv("sum_rows_f32", "sum_rows.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cross_entropy_loss_f32", "cross_entropy_loss.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index ce74e26add0104fd32f6deaafe2b36f44c02f083..ec3c4935c7eaf63ff8876cd54c62251866acf011 100644
 --- a/src/CMakeLists.txt
@@ -23,7 +151,7 @@ index ce74e26add0104fd32f6deaafe2b36f44c02f083..ec3c4935c7eaf63ff8876cd54c622518
      arch/qwen3_asr/weights.cpp
      arch/qwen3_asr/encoder.cpp
 diff --git a/src/arch/qwen3_asr/model.cpp b/src/arch/qwen3_asr/model.cpp
-index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41cf5d2bfca 100644
+index 401c2f34a2c301233baf1a959224a74980f30b2f..fa57bfe0fff8298919d9ba60cbf1726fbf566d23 100644
 --- a/src/arch/qwen3_asr/model.cpp
 +++ b/src/arch/qwen3_asr/model.cpp
 @@ -183,7 +183,12 @@ transcribe_status load_header(Loader &                             loader,
@@ -280,7 +408,18 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
      if (const ggml_status gs = ggml_backend_sched_graph_compute(cc->sched, pb.graph); gs != GGML_STATUS_SUCCESS) {
          log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "qwen3_asr run: prefill graph compute failed (%d)", static_cast<int>(gs));
          return TRANSCRIBE_ERR_BACKEND;
-@@ -1184,6 +1260,9 @@ transcribe_status run(transcribe_session *          session,
+@@ -1162,6 +1238,10 @@ transcribe_status run(transcribe_session *          session,
+     if (sb.graph == nullptr || sb.out == nullptr) {
+         return TRANSCRIBE_ERR_GGUF;
+     }
++    // Tag only the single-position greedy head for this exact model.
++    if (cm->variant == "qwen3-asr-0.6b") {
++        ggml_set_name(sb.out, "qwen3_asr.0_6b.step.argmax");
++    }
+     ggml_backend_sched_reset(cc->sched);
+     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(cc->sched, sb.graph, "qwen3_asr")) {
+         transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
+@@ -1184,6 +1264,9 @@ transcribe_status run(transcribe_session *          session,
      const int64_t t_step_loop_start = ggml_time_us();
      bool          repeating         = false;
      while (next_tok != eos_id && static_cast<int32_t>(generated_ids.size()) < max_new && cur_past + 1 <= max_n_kv) {
@@ -290,7 +429,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
          const int64_t t_set0 = ggml_time_us();
 
          ggml_backend_tensor_set(sb.input_id_in, &next_tok, 0, sizeof(int32_t));
-@@ -1246,6 +1325,12 @@ transcribe_status run(transcribe_session *          session,
+@@ -1246,6 +1329,12 @@ transcribe_status run(transcribe_session *          session,
          transcribe::trim_repetition_at_budget_stop(generated_ids, "qwen3_asr run");
      }
 
@@ -303,7 +442,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
      // Map granular counters to the debug-print shape. With graph reuse all
      // per-step overhead collapses to tensor_set; build/alloc/ctx_reset are
      // amortized in t_step_build_once_us.
-@@ -1258,6 +1343,30 @@ transcribe_status run(transcribe_session *          session,
+@@ -1258,6 +1347,30 @@ transcribe_status run(transcribe_session *          session,
          generated_ids.pop_back();
      }
 
@@ -334,7 +473,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
      // Decode generated ids to text (Tokenizer::decode handles the "gpt2"
      // byte-level inversion natively).
      std::string raw_text = cm->tok.decode(generated_ids.data(), static_cast<int>(generated_ids.size()));
-@@ -1292,13 +1401,23 @@ transcribe_status run(transcribe_session *          session,
+@@ -1292,13 +1405,23 @@ transcribe_status run(transcribe_session *          session,
          transcript_text = raw_text.substr(sep + std::strlen("<asr_text>"));
      }
 
@@ -359,7 +498,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
          const double sum_ms = (cc->t_mel_us + t_enc_build_us + cc->t_encode_us + t_enc_d2h_us + t_prefill_build_us +
                                 t_prefill_compute_us + t_prefill_logits_us + t_step_loop_us) *
                                ms;
-@@ -1335,6 +1454,7 @@ transcribe_status run(transcribe_session *          session,
+@@ -1335,6 +1458,7 @@ transcribe_status run(transcribe_session *          session,
      cc->full_text   = transcript_text;
      cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
      cc->has_result  = true;
@@ -367,7 +506,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
      transcribe_session::SegmentEntry seg{};
      seg.text  = transcript_text;
      seg.t0_ms = 0;
-@@ -1346,6 +1466,15 @@ transcribe_status run(transcribe_session *          session,
+@@ -1346,6 +1470,15 @@ transcribe_status run(transcribe_session *          session,
      return cc->truncation_status();
  }
 
@@ -383,7 +522,7 @@ index 401c2f34a2c301233baf1a959224a74980f30b2f..a9fbc63c6bae41fd896bc90c39ecc41c
  // ===========================================================================
  // Offline batched decode (transcribe_run_batch)
  // ===========================================================================
-@@ -2015,10 +2144,10 @@ extern const Arch arch = {
+@@ -2015,10 +2148,10 @@ extern const Arch arch = {
      /* .run              = */ run,
      /* .run_batch        = */ run_batch,
      /* .stream_validate  = */ nullptr,
